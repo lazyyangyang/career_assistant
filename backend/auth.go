@@ -74,6 +74,7 @@ func appRoutes(db *sql.DB, c authConfig, runs runConfig, files *attachments) htt
 	a := authAPI{db, c, make(chan struct{}, 4)}
 	mux := routes(db, registrationHandler(db))
 	mux.Handle("POST /api/attachments/uploads", a.uploadInit(files))
+	a.transferRoutes(mux, files)
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)
 	a.runRoutes(mux, runs)

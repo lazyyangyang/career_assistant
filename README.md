@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-2，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -220,7 +220,7 @@ SOURCE migrations/006_attachments.sql
 
 | 配置 | 默认值 | 作用 |
 | --- | --- | --- |
-| CHAT_ATTACHMENTS_ENABLED | false | 打开初始化接口，关闭时已登录请求返回 503 |
+| CHAT_ATTACHMENTS_ENABLED | false | 打开初始化、写入分片及完成接口，关闭时已登录请求返回 503 |
 | ATTACHMENT_STORAGE_ROOT | .attachment-data | 默认相对服务工作目录，多个进程请指向同一专用绝对路径 |
 | ATTACHMENT_MIN_FREE_BYTES | 268435456 | 保留 256 MiB 磁盘空间 |
 | ATTACHMENT_LIMITS | 下表所列字段 | JSON 对象，可覆盖部分字段 |
@@ -238,9 +238,25 @@ POST /api/attachments/uploads 使用 M03 Bearer 认证。提交 client_upload_id
 - 201 返回上传和附件 ID、分片参数、过期时间及确认进度。同账号相同请求编号和元数据重放不会再次占用配额。改用同一编号提交不同文件返回 409，过期返回 410。
 - 账号用量包括未删除的已上传文件、未过期的上传预留、校验中预留。文件或账号超限返回 413，格式不支持返回 415，参数无效返回 422，活跃数量超限返回 429。磁盘不足返回 503。
 - 磁盘检查按全部活跃预留和新请求的两倍估算分片及合并空间，再加最低剩余空间。该检查不阻止其他应用写入同一磁盘。存储卷须支持同目录硬链接。文件名只作元数据，磁盘键由服务端 ID 和序号生成。
-- 本阶段初始化只创建记录，尚不能通过 HTTP 发送分片。暂未接入解析、清理及聊天引用。到期后上传预留不再计入配额，记录仍保留。分片和续传见后续 M06-2。
+- 到期后上传预留不再计入配额，记录仍保留。自动清理和聊天引用尚未接入。
 
 设置 M061_EMPTY_TEST_DSN 指向独立空库，进入 backend 运行 go test -count=1 -v ./...。测试会创建 001 至 006 的表。Windows 本地临时目录验证并发写入和 SHA-256 校验，MySQL 验证初始化幂等与配额并发。跨账号争用磁盘测试使用模拟剩余字节数。
+
+## M06-2 分片上传、暂停与续传
+
+沿用 006 表结构和 Bearer 认证。下列路径均相对 /api/attachments/uploads。关闭 CHAT_ATTACHMENTS_ENABLED 后，仍允许查询和取消本人已有上传。保留原存储路径以便清理文件。
+
+| 方法和路径 | 行为 |
+| --- | --- |
+| GET 根路径 | 按创建顺序列出本人未过期的 uploading 任务 |
+| GET /{id} | 查询状态、confirmed_indices 和 confirmed_bytes。非本人返回 404，过期返回 410 |
+| PUT /{id}/chunks/{index} | 序号从 0 开始，Content-Type 为 application/octet-stream，X-Chunk-SHA256 为该分片的小写 SHA-256。末片按剩余长度发送 |
+| POST /{id}/complete | 缺片返回 409 和 details.missing_indices。齐全后返回 202，进入 verifying，重复提交不会重复排队 |
+| DELETE /{id} | 取消上传、释放预留、撤销任务并清理分片。可重试，成功返回 204。已上传的原件返回 409 |
+
+暂停时客户端中止当前请求。恢复时先查询服务端进度，只补传未确认的分片。分片请求时限为两分钟，流式校验期间不持有数据库行锁。发布前重新加锁检查状态。相同序号和内容可重传，内容冲突返回 409，超长返回 413，长度不足或摘要不符返回 422。
+
+M061_EMPTY_TEST_DSN 的 TestAttachmentMySQL/transfer 覆盖乱序续传、并发重传、重复完成和取消清理。当前仅将 finalize 任务写入 MySQL，整文件校验和解析由后续 M06-3 Worker 处理。尚未切换前端。
 
 ## 分阶段迁移
 

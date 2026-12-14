@@ -237,4 +237,70 @@ func TestAttachmentMySQL(t *testing.T) {
 	if n != 0 {
 		t.Fatal("orphan records")
 	}
+	t.Run("transfer", func(t *testing.T) {
+		uid, bearer := account("transfer")
+		v, e := service.reserve(ctx, db, uid, uploadInit{"transfer", "test.txt", 6, testDigest("abcdef"), "text/plain"})
+		must(e)
+		base := "/api/attachments/uploads/" + v.ID
+		request := func(method, path, data string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(method, base+path, strings.NewReader(data))
+			r.Header.Set("Authorization", "Bearer "+bearer)
+			r.Header.Set("Content-Type", "application/octet-stream")
+			r.Header.Set("X-Chunk-SHA256", testDigest(data))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			return w
+		}
+		check := func(method, path, data string, status int) string {
+			t.Helper()
+			w := request(method, path, data)
+			if w.Code != status {
+				t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+			}
+			return w.Body.String()
+		}
+		check("PUT", "/chunks/2", "ab", 422)
+		check("PUT", "/chunks/1", "a", 422)
+		check("PUT", "/chunks/1", "abc", 413)
+		check("PUT", "/chunks/1", "ef", 200)
+		check("PUT", "/chunks/1", "xy", 409)
+		if !strings.Contains(check("POST", "/complete", "", 409), `"missing_indices":[0]`) {
+			t.Fatal("missing indices")
+		}
+		if !strings.Contains(check("GET", "", "", 200), `"confirmed_indices":[1]`) {
+			t.Fatal("resume")
+		}
+		for _, step := range []struct {
+			method, path, data string
+			status             int
+		}{{"PUT", "/chunks/0", "abcd", 200}, {"POST", "/complete", "", 202}} {
+			ch := make(chan int, 4)
+			for range 4 {
+				go func() { ch <- request(step.method, step.path, step.data).Code }()
+			}
+			for range 4 {
+				if n := <-ch; n != step.status {
+					t.Errorf("%s: %d", step.method, n)
+				}
+			}
+		}
+		check("PUT", "/chunks/1", "ef", 409)
+		for i, data := range []string{"abcd", "ef"} {
+			must(service.store.verify(v.Attachment, &i, int64(len(data)), testDigest(data)))
+		}
+		check("DELETE", "", "", 204)
+		check("DELETE", "", "", 204)
+		check("POST", "/complete", "", 409)
+		must(db.QueryRow("SELECT COUNT(*) FROM attachment_jobs WHERE attachment_id=? AND status='canceled'", v.Attachment).Scan(&n))
+		if n != 1 {
+			t.Fatal("job count", n)
+		}
+		must(db.QueryRow("SELECT reserved_bytes FROM attachment_uploads WHERE id=?", v.ID).Scan(&n))
+		if n != 0 {
+			t.Fatal("reservation", n)
+		}
+		if _, err := service.store.root.Stat(v.Attachment + "/chunk-0"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("leftover", err)
+		}
+	})
 }

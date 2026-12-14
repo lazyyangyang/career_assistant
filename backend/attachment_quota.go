@@ -96,12 +96,15 @@ func (p uploadProblem) Error() string { return p.code }
 var invalidUpload = uploadProblem{422, "INVALID_FILE", "附件请求参数无效"}
 
 func uploadFailure(w http.ResponseWriter, err error) {
+	uploadFailureDetails(w, err, struct{}{})
+}
+func uploadFailureDetails(w http.ResponseWriter, err error, details any) {
 	var p uploadProblem
 	if !errors.As(err, &p) {
 		p = uploadProblem{503, "RESOURCE_UNAVAILABLE", "附件服务暂不可用"}
 	}
 	w.WriteHeader(p.status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"code": p.code, "message": p.message, "request_id": newID(), "details": struct{}{}, "retryable": p.status == 429 || p.status == 503})
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": p.code, "message": p.message, "request_id": newID(), "details": details, "retryable": p.status == 429 || p.status == 503})
 }
 
 func (a authAPI) uploadInit(service *attachments) http.Handler {
@@ -160,6 +163,9 @@ func priorUpload(ctx context.Context, tx *sql.Tx, uid string, in uploadInit, now
 	if v.State != "uploading" && v.State != "verifying" && v.State != "uploaded" {
 		return v, uploadProblem{409, "STATE_CONFLICT", "当前状态不允许此操作"}
 	}
+	return progressInfo(ctx, tx, v)
+}
+func progressInfo(ctx context.Context, tx *sql.Tx, v uploadInfo) (uploadInfo, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT ordinal,size_bytes FROM attachment_chunks WHERE upload_id=? ORDER BY ordinal", v.ID)
 	if err != nil {
 		return v, err
