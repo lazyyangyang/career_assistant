@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04 和 M05-1，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -102,6 +102,34 @@ SOURCE migrations/003_resumes.sql
 - TXT 使用 UTF-8，DOCX 读取主文档的正文段落，主 XML 上限 20 MiB。PDF 使用独立 Go 子进程读取文本层，最多 100 页、3 秒、同时 2 个任务。内存目标为软限制。无 OCR，复杂排版、字体与原 Python 提取效果可能有差异。
 - M04_EMPTY_TEST_DSN 指向单独的新空库，连接参数须包含 parseTime=true。运行 go test -count=1 -v ./... 会创建三张表和合成数据，不能与 M02、M03 测试共用库。
 - Windows 临时 MySQL 9.0.1 验证了同账号 8 路并发创建、跨账号拒绝、重命名、启用、删除回退和未启用草稿。另用编译后的服务上传中文 TXT、中文 DOCX 和简单英文 PDF 并核对正文。未切换前端或导入历史简历。
+
+## M05-1 聊天会话与历史消息
+
+确认使用已完成 001 至 003 的独立测试库。在 backend 目录启动 MySQL 客户端并执行一次。
+
+```sql
+SELECT DATABASE();
+SOURCE migrations/004_chat_history.sql
+```
+
+接口沿用 M03 的 Bearer 身份校验。聊天会话 ID 与认证会话 ID 独立。
+
+| 请求 | 行为 |
+| --- | --- |
+| GET /api/chat/sessions | 仅返回本人会话，最近更新的排在前面，时间相同时用 ID 排序 |
+| GET /api/chat/sessions/{sid}/messages | 按会话内序号读取消息。已存在的空会话返回空数组 |
+| DELETE /api/chat/sessions/{sid} | 删除会话和所属消息，成功返回 204。待生成的会话返回 409 |
+
+无效或失效的访问令牌返回 401。会话不属于当前账号或不存在时均返回 404。删除关联简历会将 resume_id 置空，保留聊天历史。
+
+### 供后续任务模块使用
+
+- beginChatTurn 在调用方事务中创建会话或锁定本人已有会话，校验简历和业务类型，按顺序写入用户消息、助手占位消息，并记录 pending_message_id。首条消息的前 40 个字符作为标题。
+- finishChatTurn 仅接受匹配当前占位消息的回复并清除待处理标记。两个函数都由调用方决定提交或回滚。M05-2 需要将任务受理、结束和失败状态与对应写入放在同一事务中。
+- 本阶段没有单独创建会话或写入消息的公共接口。任务、Worker、Redis 和 SSE 尚未接入。没有导入旧历史时，新库的会话列表为空。
+- attachments 暂为空数组，context_usage 和 generation_status 暂为 null。M06 与 M08 接入时需补充附件回读、引用释放及面试快照清理。
+
+设置 M051_EMPTY_TEST_DSN，指向单独的空库并带 parseTime=true。在 backend 运行 go test -count=1 -v ./...，测试会创建 001 至 004 的表及合成账号。不要与其他模块的测试库共用。
 
 ## 分阶段迁移
 
