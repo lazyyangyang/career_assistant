@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestRoutes(t *testing.T) {
 			p.err = errors.New("private database details")
 		}
 		w := httptest.NewRecorder()
-		routes(p).ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		routes(p, http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 		if w.Code != tc.code || p.calls != tc.calls || (tc.body != "" && (w.Body.String() != tc.body || w.Header().Get("Content-Type") != "application/json")) {
 			t.Errorf("%s %s: status=%d calls=%d body=%q", tc.method, tc.path, w.Code, p.calls, w.Body.String())
 		}

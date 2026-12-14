@@ -1,0 +1,10 @@
+CREATE TABLE users (
+    id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    username VARCHAR(64) NOT NULL,
+    email VARCHAR(254) NOT NULL,
+    hashed_password VARCHAR(256) CHARACTER SET ascii NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    UNIQUE KEY ix_users_username (username),
+    UNIQUE KEY ix_users_email (email)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

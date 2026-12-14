@@ -1,10 +1,10 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库只包含第一阶段的后端，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 和 M02，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
-使用 Go 1.23 或更高版本。进入 backend，先运行以下检查。
+使用 Go 1.26 或更高版本。进入 backend，先运行以下检查。
 
 ```powershell
 go mod download
@@ -26,6 +26,26 @@ go run .
 | GET /api/ready | 200 {"status":"ready"} | 503 {"status":"unavailable"} |
 
 就绪检查只验证数据库连接，超时为 2 秒。业务表结构与读写权限需要在对应模块验证。
+
+## M02 用户注册
+
+仅在独立 MySQL 测试库验证。使用支持 utf8mb4_0900_bin 的 MySQL，在确认当前库后，从 backend 目录启动的 MySQL 客户端中执行以下语句一次。
+
+```sql
+SELECT DATABASE();
+SOURCE migrations/001_users.sql
+```
+
+程序使用参数化单条 INSERT 和 MySQL 默认自动提交。保持 autocommit=1。用户名和邮箱分别有唯一索引，区分大小写，邮箱域名由服务规范化。邮箱列扩展至 254 字符。未进行历史数据迁移。
+
+向 POST /api/auth/register 发送 JSON 字段 username、email、password，并提供 X-CSRF-Protection 头，值为 1。允许无 Origin、同源或白名单来源。AUTH_ALLOWED_ORIGINS 为逗号分隔列表，默认允许 http://localhost:5173 和 http://127.0.0.1:5173。前端保持同源代理，尚未启用跨域访问。
+
+- 201 只返回 id、username、email，不创建会话或签发凭证。
+- 403 表示请求保护校验失败。409 表示用户名或邮箱重复。422 表示字段或 JSON 无效。其他数据库错误返回 500。
+- 用户名 2 至 64 个字符。密码至少 6 个字符，bcrypt 成本 12。Go 对 UTF-8 超过 72 字节的密码返回 422，与 Python 声明的 128 字符上限不同。每进程最多同时执行 4 个注册哈希，超出返回 503。请求体限制为 16 KiB。
+- 邮箱使用 net/mail 和 IDNA 规范化，特殊邮箱格式与 Python EmailStr 的完全一致性尚未验证。
+
+集成测试默认跳过。仅为全新的空测试库设置 M02_EMPTY_TEST_DSN 后运行 go test -count=1 -v ./...。测试会创建 users 表并保留合成账号，重复测试请使用新的空库。不要指向业务库。
 
 ## 分阶段迁移
 

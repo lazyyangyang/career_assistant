@@ -21,7 +21,7 @@ func status(w http.ResponseWriter, code int, value string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": value})
 }
 
-func routes(db pinger) http.Handler {
+func routes(db pinger, register http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		status(w, http.StatusOK, "ok")
@@ -35,6 +35,7 @@ func routes(db pinger) http.Handler {
 		}
 		status(w, http.StatusOK, "ready")
 	})
+	mux.Handle("POST /api/auth/register", register)
 	return mux
 }
 
@@ -58,7 +59,7 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	server := http.Server{Addr: addr, Handler: routes(db), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	server := http.Server{Addr: addr, Handler: routes(db, registrationHandler(db)), ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("listening on %s", addr)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
