@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M03，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -73,6 +73,35 @@ SOURCE migrations/002_auth_sessions.sql
 - POST /sessions/{sid}/logout 删除目标会话及对应 Cookie，返回 204。已退出可重复调用。活跃会话凭证不匹配时返回 401。旧 POST /refresh 和 /logout 返回 410。
 
 集成测试使用 M03_EMPTY_TEST_DSN 指向另一个全新空库，执行 go test -count=1 -v ./... 会建立两张表并写入合成数据。不要与 M02_EMPTY_TEST_DSN 共用库。自动化覆盖同账号会话配额、跨会话凭证拒绝、刷新、过期与退出。浏览器标签页恢复和前端切换仍待验证。历史登录会话不导入。
+
+## M04 简历与版本管理
+
+确认目标为已完成 001 和 002 的独立 MySQL 测试库，从 backend 目录启动 MySQL 客户端并执行一次。
+
+```sql
+SELECT DATABASE();
+SOURCE migrations/003_resumes.sql
+```
+
+所有接口均需 M03 Bearer 令牌。列表仅返回本人数据，其他用户的简历与不存在的简历均返回 404。
+
+| 请求 | 行为 |
+| --- | --- |
+| POST /api/resumes | JSON 传入 title、content 和可选布尔值 is_active，默认启用，返回 201 |
+| POST /api/resumes/upload | multipart 表单传入 file 和可选 title，提取正文并启用新版本，返回 201 |
+| GET /api/resumes | 按版本号降序返回含正文的数组 |
+| GET /api/resumes/{id} | 返回指定版本 |
+| PATCH /api/resumes/{id} | 修改 title 或 is_active，正文变动须创建新版本 |
+| DELETE /api/resumes/{id} | 删除后返回 204，若删除当前版本则启用剩余的最高版本 |
+
+同一用户的写入先锁定 users 行，再按现存最大版本号加一分配版本。删除最高版本后编号可能复用，引用请使用 id。唯一索引限制每人每个版本号仅一条，每人最多一份启用的简历。显式停用允许没有当前版本。
+
+### 上传范围与兼容性
+
+- 新建 JSON 和单个文件各限 10 MiB。新建标题和正文去除首尾空白后不能为空，标题最长 128 个字符。上传未提供标题时使用文件名。仅保存正文和版本信息。
+- TXT 使用 UTF-8，DOCX 读取主文档的正文段落，主 XML 上限 20 MiB。PDF 使用独立 Go 子进程读取文本层，最多 100 页、3 秒、同时 2 个任务。内存目标为软限制。无 OCR，复杂排版、字体与原 Python 提取效果可能有差异。
+- M04_EMPTY_TEST_DSN 指向单独的新空库，连接参数须包含 parseTime=true。运行 go test -count=1 -v ./... 会创建三张表和合成数据，不能与 M02、M03 测试共用库。
+- Windows 临时 MySQL 9.0.1 验证了同账号 8 路并发创建、跨账号拒绝、重命名、启用、删除回退和未启用草稿。另用编译后的服务上传中文 TXT、中文 DOCX 和简单英文 PDF 并核对正文。未切换前端或导入历史简历。
 
 ## 分阶段迁移
 

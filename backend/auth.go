@@ -69,6 +69,7 @@ type authAPI struct {
 func apiRoutes(db *sql.DB, c authConfig) http.Handler {
 	a := authAPI{db, c, make(chan struct{}, 4)}
 	mux := routes(db, registrationHandler(db))
+	a.resumeRoutes(mux)
 	mux.Handle("POST /api/auth/login", protected(a.login))
 	mux.Handle("POST /api/auth/sessions/{sid}/refresh", protected(a.session))
 	mux.Handle("POST /api/auth/sessions/{sid}/logout", protected(a.session))

@@ -40,6 +40,12 @@ func routes(db pinger, register http.Handler) *http.ServeMux {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--resume-pdf" {
+		if extractPDF() != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	cfg, err := mysql.ParseDSN(os.Getenv("MYSQL_DSN"))
 	if err != nil || cfg.DBName == "" || cfg.User == "" {
 		log.Fatal("MYSQL_DSN must specify a MySQL user and database")
