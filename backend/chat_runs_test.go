@@ -141,7 +141,7 @@ func TestRunMySQL(t *testing.T) {
 	if !errors.Is(deleteChat(ctx, db, uid, first.Session), errChatBusy) {
 		t.Fatal("lost pending marker")
 	}
-	must(executeRun(db, c, k, func(context.Context, string) (runOutput, error) { return runOutput{}, errors.New("private") }))
+	must(executeRun(db, c, k, func(context.Context, string, emitText) (runOutput, error) { return runOutput{}, errors.New("private") }))
 	w := call(h, b, "/"+k.id, "")
 	var failed runView
 	must(json.Unmarshal(w.Body.Bytes(), &failed))

@@ -73,6 +73,7 @@ func configuredRoutes(db *sql.DB, c authConfig, runs runConfig) http.Handler {
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)
 	a.runRoutes(mux, runs)
+	mux.HandleFunc("GET /api/chat/runs/{id}/events", a.observe(runs.events))
 	mux.Handle("POST /api/auth/login", protected(a.login))
 	mux.Handle("POST /api/auth/sessions/{sid}/refresh", protected(a.session))
 	mux.Handle("POST /api/auth/sessions/{sid}/logout", protected(a.session))
@@ -165,21 +166,25 @@ func (c authConfig) parse(raw string) (accessClaims, bool) {
 }
 
 // Recheck the live session on every authenticated request, including after logout.
-func (a authAPI) currentUser(w http.ResponseWriter, r *http.Request) (user, bool) {
+func (a authAPI) lookupUser(r *http.Request) (user, error) {
 	var u user
-	invalid := func() (user, bool) { failure(w, 401, "无效或已过期的 Token"); return user{}, false }
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if len(r.Header.Values("Authorization")) != 1 || len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return invalid()
+		return user{}, sql.ErrNoRows
 	}
 	claims, ok := a.parse(parts[1])
 	if !ok {
-		return invalid()
+		return user{}, sql.ErrNoRows
 	}
 	err := a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.email FROM users u JOIN auth_sessions s ON s.user_id=u.id
  WHERE s.id=? AND u.id=? AND s.expires_at>UNIX_TIMESTAMP()`, claims.SID, claims.Subject).Scan(&u.ID, &u.Username, &u.Email)
+	return u, err
+}
+func (a authAPI) currentUser(w http.ResponseWriter, r *http.Request) (user, bool) {
+	u, err := a.lookupUser(r)
 	if errors.Is(err, sql.ErrNoRows) {
-		return invalid()
+		failure(w, 401, "无效或已过期的 Token")
+		return user{}, false
 	}
 	if err != nil {
 		unavailable(w)
@@ -187,7 +192,6 @@ func (a authAPI) currentUser(w http.ResponseWriter, r *http.Request) (user, bool
 	}
 	return u, true
 }
-
 func (a authAPI) me(w http.ResponseWriter, r *http.Request) {
 	if u, ok := a.currentUser(w, r); ok {
 		_ = json.NewEncoder(w).Encode(u)

@@ -18,12 +18,14 @@ import (
 )
 
 type runConfig struct {
+	events                                         *runEvents
+	eventLimit, eventTTL                           int
 	enabled                                        bool
 	perUser, capacity, concurrency, lease, timeout int
 }
 
 func loadRuns() (runConfig, error) {
-	c := runConfig{perUser: 3, capacity: 100, concurrency: 2, lease: 60, timeout: 600}
+	c := runConfig{eventLimit: 2000, eventTTL: 86400, perUser: 3, capacity: 100, concurrency: 2, lease: 60, timeout: 600}
 	if v, ok := os.LookupEnv("CHAT_RUNS_ENABLED"); ok {
 		b, e := strconv.ParseBool(v)
 		if e != nil {
@@ -36,6 +38,7 @@ func loadRuns() (runConfig, error) {
 		p        *int
 		min, max int
 	}{
+		{"RUN_EVENT_LIMIT", &c.eventLimit, 100, 100000}, {"RUN_EVENT_TTL", &c.eventTTL, 60, 2592000},
 		{"CHAT_RUNS_PER_USER", &c.perUser, 1, 100000}, {"CHAT_RUNS_CAPACITY", &c.capacity, 1, 1000000},
 		{"RUN_WORKER_CONCURRENCY", &c.concurrency, 1, 16}, {"RUN_LEASE_SECONDS", &c.lease, 30, 86400}, {"RUN_TIMEOUT", &c.timeout, 10, 86400},
 	} {
@@ -133,7 +136,7 @@ func completeRun(ctx context.Context, db *sql.DB, j claimedRun, out runOutput, c
 	return tx.Commit()
 }
 
-type runExecutor func(context.Context, string) (runOutput, error)
+type runExecutor func(context.Context, string, emitText) (runOutput, error)
 
 // The executor receives private snapshots. Keep the adapter local and reject redirects.
 func localExecutor(endpoint string) (runExecutor, error) {
@@ -142,7 +145,7 @@ func localExecutor(endpoint string) (runExecutor, error) {
 		return nil, errors.New("RUN_EXECUTOR_URL must be an HTTP loopback endpoint with an explicit port")
 	}
 	client := http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return func(ctx context.Context, input string) (runOutput, error) {
+	return func(ctx context.Context, input string, emit emitText) (runOutput, error) {
 		var out runOutput
 		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(input))
 		if err != nil {
@@ -157,6 +160,9 @@ func localExecutor(endpoint string) (runExecutor, error) {
 		invalid := errors.New("invalid executor response")
 		if res.StatusCode != 200 {
 			return out, invalid
+		}
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(res.Header.Get("Content-Type"), ";", 2)[0]), "application/x-ndjson") {
+			return readExecutorStream(res.Body, emit)
 		}
 		buf, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
 		if err != nil || len(buf) > 2<<20 || json.Unmarshal(buf, &out) != nil || strings.TrimSpace(out.Text) == "" || len([]rune(out.Text)) > 100000 {
@@ -179,7 +185,7 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 		err error
 	}
 	done := make(chan result, 1)
-	go func() { out, e := exec(ctx, j.input); done <- result{out, e} }()
+	go func() { out, e := exec(ctx, j.input, streamProgress(ctx, c.events, j)); done <- result{out, e} }()
 	var out runOutput
 	code := ""
 loop:
@@ -208,7 +214,16 @@ loop:
 	}
 	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	return completeRun(save, db, j, out, code)
+	if err := completeRun(save, db, j, out, code); err != nil {
+		return err
+	}
+	if c.events != nil {
+		v, err := readRun(save, db, j.uid, "id=?", j.id)
+		if err == nil && v.Attempt == j.attempt {
+			_ = c.events.publish(save, v, terminalName(v.Status), v)
+		}
+	}
+	return nil
 }
 
 func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {

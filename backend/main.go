@@ -66,6 +66,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	runs.events, err = openEvents(runs)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if runs.events != nil {
+		defer runs.events.db.Close()
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--worker" {
 		if !runs.enabled {
 			log.Fatal("CHAT_RUNS_ENABLED must be true")

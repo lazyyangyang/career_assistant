@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 和 M05-2，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-3，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -159,9 +159,30 @@ API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。A
 - 同账号相同请求 ID 和相同输入返回原任务，输入变化返回 409。删除会话会级联删除其任务，幂等范围以记录存续期为限。可选 agent_type 为 jd、resume、interview。followup 与 JD 的 update 需要 session_id。附件和项目面试尚未开放。
 - 受理事务锁定 chat_admission 单行，检查用户及总配额，原子保存消息、输入快照和任务。CHAT_RUNS_PER_USER 默认 3，CHAT_RUNS_CAPACITY 默认 100。配额统计 queued 和 running，超限返回 429。关闭开关仍允许读取已存在的任务。
 - Worker 使用 FOR UPDATE SKIP LOCKED 领取任务。RUN_WORKER_CONCURRENCY 默认每进程 2，范围 1 到 16。RUN_LEASE_SECONDS 默认 60，三分之一租期时续约。RUN_TIMEOUT 默认 600 秒。完成时校验 Worker、尝试次数和租期，原子更新任务与回复。
-- M05-3 再接入 Redis Streams 和 SSE。目前仅通过 GET 查询。M05-4 再处理取消、重试、队列超时和故障恢复。进程异常退出或写回失败可能留下占用配额并阻止删除的任务，当前不会自动接管。
+- 实时观察见 M05-3。M05-4 再处理取消、重试、队列超时和故障恢复。进程异常退出或写回失败可能留下占用配额并阻止删除的任务，当前不会自动接管。
 
 给 M052_EMPTY_TEST_DSN 指定独立空库并带 parseTime=true，运行 go test -count=1 -v ./... 会建立 001 至 005 的表。Windows 临时 MySQL 9.0.1 上另用本地 HTTP 替身、两个独立 Worker 各一个并发槽，验证 8 个合成任务各执行一次并写入历史。该结果不覆盖进程崩溃、真实模型或长时续约。
+
+## M05-3 Redis Streams 与 SSE
+
+沿用 001 至 005 的测试库，无新增 MySQL 迁移。API 和 Worker 使用相同的 REDIS_URL、RUN_ENVIRONMENT，并按 M05-2 启动。开启任务时默认连接 redis://127.0.0.1:6379/0，环境名默认 development。请使用隔离的测试实例。事件中含回复正文，需限制 Redis 访问权限。RUN_EVENT_LIMIT 默认每个任务 2000 条，RUN_EVENT_TTL 默认终态保留 86400 秒。活动快照和流每次发布刷新至少 24 小时的过期时间。删除 MySQL 会话后接口不再允许读取，Redis 副本按过期时间清除。
+
+使用 Bearer 令牌请求 GET /api/chat/runs/{id}/events?after=0-0。前端用 fetch 读取 text/event-stream。连接时始终发送最新完整 snapshot 及其 Redis 游标，替换客户端状态，再读取游标之后的增量。after 接受 Redis 数字游标格式，重连不会逐条重发快照之前的旧事件。
+
+- status 携带 phase，token 携带 content。原子更新快照和事件，按 attempt 拒绝旧尝试覆盖。若裁剪导致事件不连续，则用新快照恢复。无法恢复时发 unavailable 并结束连接。
+- MySQL 提交后才确认终态。成功发 completed，其他终态使用对应状态名。完成后重连读取 MySQL 快照和终态，无需 Redis。
+- 等待 Redis 时不占用数据库连接。每批发送前复核认证和归属，认证失效发 auth_expired。断开观察不会取消 Worker。Redis 发布失败时本次执行停止增量推送，仍尝试写入 MySQL 终态。当前没有定期将部分正文写入 MySQL。
+- 原执行服务的普通 JSON 响应继续受支持，只在完成后提供正文。实时模式要求执行服务返回 application/x-ndjson，逐行写入并及时刷新，例如
+
+```jsonl
+{"token":"第一段"}
+{"token":"第二段"}
+{"done":true}
+```
+
+最后一行可以附带 structured_json 字符串。未收到 done 就断流按执行失败处理。真实模型、浏览器页面及反向代理缓冲尚未联调。
+
+将 M053_TEST_REDIS_URL 指向独立 Redis，再运行 go test -count=1 -v ./... 可验证裁剪、旧尝试保护、游标读取和过期时间。数据库测试仍需各模块单独的空库。
 
 ## 分阶段迁移
 
