@@ -2,16 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/mail"
-	"os"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -75,35 +71,12 @@ func registrationConflict(err error) bool {
 }
 
 func registrationHandler(db executor) http.Handler {
-	origins := []string{"http://localhost:5173", "http://127.0.0.1:5173"}
-	if v, ok := os.LookupEnv("AUTH_ALLOWED_ORIGINS"); ok {
-		origins = strings.Split(v, ",")
-		for i := range origins {
-			origins[i] = strings.TrimSpace(origins[i])
-		}
-	}
 	slots := make(chan struct{}, 4)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Pragma", "no-cache")
-		w.Header().Set("Content-Type", "application/json")
+	return protected(func(w http.ResponseWriter, r *http.Request) {
 		reply := func(code int, v any) { w.WriteHeader(code); _ = json.NewEncoder(w).Encode(v) }
 		fail := func(code int, msg string) { reply(code, map[string]string{"detail": msg}) }
 		invalid := func(field, msg string) {
 			reply(422, map[string]any{"detail": []any{map[string]any{"loc": []string{"body", field}, "msg": msg, "type": "value_error"}}})
-		}
-		if r.Header.Get("X-CSRF-Protection") != "1" {
-			fail(403, "缺少认证请求保护头")
-			return
-		}
-		scheme := "http://"
-		if r.TLS != nil {
-			scheme = "https://"
-		}
-		origin := r.Header.Get("Origin")
-		if len(r.Header.Values("Origin")) > 1 || (origin != "" && origin != scheme+r.Host && !slices.Contains(origins, origin)) {
-			fail(403, "不允许的请求来源")
-			return
 		}
 		var body map[string]json.RawMessage
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
@@ -144,11 +117,7 @@ func registrationHandler(db executor) http.Handler {
 			fail(500, "认证服务暂不可用，请稍后重试")
 			return
 		}
-		var id [16]byte
-		rand.Read(id[:])
-		id[6] = (id[6] & 0x0f) | 0x40
-		id[8] = (id[8] & 0x3f) | 0x80
-		u.ID = hex.EncodeToString(id[:])
+		u.ID = newID()
 		_, err = db.ExecContext(ctx, "INSERT INTO users (id,username,email,hashed_password) VALUES (?,?,?,?)", u.ID, u.Username, u.Email, string(hash))
 		switch {
 		case registrationConflict(err):
