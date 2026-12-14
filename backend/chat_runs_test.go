@@ -75,7 +75,7 @@ func TestRunMySQL(t *testing.T) {
 	}
 	uid, a := user("alice")
 	_, b := user("bob")
-	c := runConfig{enabled: true, capacity: 2, perUser: 1, lease: 60, timeout: 10}
+	c := runConfig{enabled: true, queueTimeout: 300, capacity: 2, perUser: 1, lease: 60, timeout: 10}
 	h := configuredRoutes(db, cfg, c)
 	call := func(handler http.Handler, token, path, body string) *httptest.ResponseRecorder {
 		method := "GET"
@@ -120,9 +120,9 @@ func TestRunMySQL(t *testing.T) {
 	expect(call(h, b, "", body), 200)
 	_, d := user("carol")
 	expect(call(h, d, "", body), 429)
-	j, e := claimRun(ctx, db, newID(), 60)
+	j, e := claimRun(ctx, db, newID(), 60, 300)
 	must(e)
-	k, e := claimRun(ctx, db, newID(), 60)
+	k, e := claimRun(ctx, db, newID(), 60, 300)
 	must(e)
 	if k.id == first.ID {
 		j, k = k, j
@@ -130,7 +130,7 @@ func TestRunMySQL(t *testing.T) {
 	if j.id != first.ID || k.id == j.id || j.attempt != 1 {
 		t.Fatal("claim")
 	}
-	if _, e = claimRun(ctx, db, newID(), 60); !errors.Is(e, sql.ErrNoRows) {
+	if _, e = claimRun(ctx, db, newID(), 60, 300); !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal(e)
 	}
 	stale := j
@@ -153,7 +153,7 @@ func TestRunMySQL(t *testing.T) {
 	expect(call(h, a, "", body), 200)
 	update := `{"client_request_id":"two","mode":"update","session_id":"` + first.Session + `","content":"MySQL"}`
 	expect(call(h, a, "", update), 200)
-	next, e := claimRun(ctx, db, newID(), 60)
+	next, e := claimRun(ctx, db, newID(), 60, 300)
 	must(e)
 	var snap struct {
 		Raw     string        `json:"raw_jd"`
@@ -174,4 +174,21 @@ func TestRunMySQL(t *testing.T) {
 	must(completeRun(ctx, db, next, runOutput{Text: "done"}, ""))
 	must(deleteChat(ctx, db, uid, first.Session))
 	expect(call(h, a, "/"+first.ID, ""), 404)
+	w = call(h, a, "", body)
+	expect(w, 200)
+	var queued runView
+	must(json.Unmarshal(w.Body.Bytes(), &queued))
+	path := "/" + queued.ID + "/cancel"
+	expect(call(h, b, path, "{}"), 404)
+	for range 2 {
+		w = call(h, a, path, "{}")
+		expect(w, 200)
+		var stopped runView
+		must(json.Unmarshal(w.Body.Bytes(), &stopped))
+		if stopped.Status != "cancelled" || !stopped.Cancel || stopped.Attempt != 0 {
+			t.Fatal(stopped)
+		}
+	}
+	must(deleteChat(ctx, db, uid, queued.Session))
+	t.Run("recovery", func(t *testing.T) { testRecovery(t, db, uid, c) })
 }

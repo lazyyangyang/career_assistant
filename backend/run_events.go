@@ -53,10 +53,11 @@ func (e *runEvents) keys(id string) []string {
 var publishEvent = redis.NewScript(`
 local prior=redis.call('HGET',KEYS[1],'attempt')
 if prior and tonumber(prior)>tonumber(ARGV[1]) then return 0 end
+if prior==ARGV[1] and redis.call('HGET',KEYS[1],'terminal')=='1' then return 0 end
 local prev=redis.call('HGET',KEYS[1],'cursor') or '0-0'
 if prior~=ARGV[1] then prev='0-0' end
 local id=redis.call('XADD',KEYS[2],'MAXLEN','=',ARGV[5],'*','event',ARGV[2],'data',ARGV[3],'prev',prev,'attempt',ARGV[1])
-redis.call('HSET',KEYS[1],'attempt',ARGV[1],'data',ARGV[4],'cursor',id)
+redis.call('HSET',KEYS[1],'attempt',ARGV[1],'data',ARGV[4],'cursor',id,'terminal',ARGV[7])
 redis.call('EXPIRE',KEYS[1],ARGV[6])
 redis.call('EXPIRE',KEYS[2],ARGV[6])
 return 1`)
@@ -76,7 +77,7 @@ func (e *runEvents) publish(ctx context.Context, v runView, name string, data an
 	}
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	n, err := publishEvent.Run(ctx, e.db, e.keys(v.ID), v.Attempt, name, string(payload), string(snap), e.limit, ttl).Int()
+	n, err := publishEvent.Run(ctx, e.db, e.keys(v.ID), v.Attempt, name, string(payload), string(snap), e.limit, ttl, v.Status != "running").Int()
 	if err != nil {
 		return err
 	}
@@ -101,6 +102,7 @@ func (e *runEvents) snapshot(ctx context.Context, v runView) (runView, string, e
 	if current.Attempt != v.Attempt {
 		return v, "0-0", nil
 	}
+	current.Cancel = v.Cancel
 	return current, m["cursor"], nil
 }
 

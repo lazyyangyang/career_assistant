@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-3，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -158,8 +158,8 @@ API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。A
 
 - 同账号相同请求 ID 和相同输入返回原任务，输入变化返回 409。删除会话会级联删除其任务，幂等范围以记录存续期为限。可选 agent_type 为 jd、resume、interview。followup 与 JD 的 update 需要 session_id。附件和项目面试尚未开放。
 - 受理事务锁定 chat_admission 单行，检查用户及总配额，原子保存消息、输入快照和任务。CHAT_RUNS_PER_USER 默认 3，CHAT_RUNS_CAPACITY 默认 100。配额统计 queued 和 running，超限返回 429。关闭开关仍允许读取已存在的任务。
-- Worker 使用 FOR UPDATE SKIP LOCKED 领取任务。RUN_WORKER_CONCURRENCY 默认每进程 2，范围 1 到 16。RUN_LEASE_SECONDS 默认 60，三分之一租期时续约。RUN_TIMEOUT 默认 600 秒。完成时校验 Worker、尝试次数和租期，原子更新任务与回复。
-- 实时观察见 M05-3。M05-4 再处理取消、重试、队列超时和故障恢复。进程异常退出或写回失败可能留下占用配额并阻止删除的任务，当前不会自动接管。
+- Worker 使用 FOR UPDATE SKIP LOCKED 领取任务。RUN_WORKER_CONCURRENCY 默认每进程 2，范围 1 到 16。RUN_LEASE_SECONDS 默认 60，每秒检查并续约。RUN_TIMEOUT 默认 600 秒。完成时校验 Worker、尝试次数和租期，原子更新任务与回复。
+- 实时观察见 M05-3。取消、重试和超时处理见 M05-4。
 
 给 M052_EMPTY_TEST_DSN 指定独立空库并带 parseTime=true，运行 go test -count=1 -v ./... 会建立 001 至 005 的表。Windows 临时 MySQL 9.0.1 上另用本地 HTTP 替身、两个独立 Worker 各一个并发槽，验证 8 个合成任务各执行一次并写入历史。该结果不覆盖进程崩溃、真实模型或长时续约。
 
@@ -171,7 +171,7 @@ API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。A
 
 - status 携带 phase，token 携带 content。原子更新快照和事件，按 attempt 拒绝旧尝试覆盖。若裁剪导致事件不连续，则用新快照恢复。无法恢复时发 unavailable 并结束连接。
 - MySQL 提交后才确认终态。成功发 completed，其他终态使用对应状态名。完成后重连读取 MySQL 快照和终态，无需 Redis。
-- 等待 Redis 时不占用数据库连接。每批发送前复核认证和归属，认证失效发 auth_expired。断开观察不会取消 Worker。Redis 发布失败时本次执行停止增量推送，仍尝试写入 MySQL 终态。当前没有定期将部分正文写入 MySQL。
+- 等待 Redis 时不占用数据库连接。每批发送前复核认证和归属，认证失效发 auth_expired。断开观察不会取消 Worker。Redis 发布失败时本次执行停止增量推送，仍尝试写入 MySQL 终态。部分正文由 M05-4 的 Worker 定期保存。
 - 原执行服务的普通 JSON 响应继续受支持，只在完成后提供正文。实时模式要求执行服务返回 application/x-ndjson，逐行写入并及时刷新，例如
 
 ```jsonl
@@ -183,6 +183,29 @@ API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。A
 最后一行可以附带 structured_json 字符串。未收到 done 就断流按执行失败处理。真实模型、浏览器页面及反向代理缓冲尚未联调。
 
 将 M053_TEST_REDIS_URL 指向独立 Redis，再运行 go test -count=1 -v ./... 可验证裁剪、旧尝试保护、游标读取和过期时间。数据库测试仍需各模块单独的空库。
+
+## M05-4 取消、重试与故障恢复
+
+沿用 001 至 005 的 MySQL 迁移。更新 API 和所有 Worker，保持各进程的超时设置一致。使用 M03 的 Bearer 令牌调用 POST /api/chat/runs/{id}/cancel，不需要请求体。其他账号收到 404。关闭任务受理后仍可查询和请求取消已有任务。
+
+| 情况 | 结果 |
+| --- | --- |
+| 取消排队任务 | 直接返回 cancelled，释放会话和配额 |
+| 取消运行中任务 | 先返回 cancel_requested=true。Worker 检测后取消上游 HTTP 请求，保留部分正文并提交 cancelled |
+| 重复取消或与正常完成同时发生 | 按事务顺序决定，已提交的终态不会被覆盖 |
+| 排队超时 | failed，错误码 queue_timeout，过期任务不能再被领取 |
+| 运行超时 | failed，错误码 run_timeout |
+| Worker 失联 | 租约过期后标为 interrupted，错误码 worker_lost。已有取消请求则标为 cancelled |
+
+RUN_QUEUE_TIMEOUT 默认 300 秒，允许 10 至 86400 秒。运行中的 Worker 每秒检查取消、续租并保存已收到的文本。进程崩溃时只能保留最近一次成功提交的内容。上游 HTTP 连接断开后，外部服务是否继续计算取决于该服务的实现。终态以 MySQL 为准，Redis 只用于观察。
+
+每个 Worker 有独立的恢复循环，每轮最多检查 50 个过期任务，逐条加锁复核。全部 Worker 停止时自动检查暂停，重启后继续。尚未开始且未超时的任务仍可领取。已开始的任务不会由其他 Worker 自动重新执行。
+
+- 提交响应丢失时，使用相同 client_request_id 和相同请求体再次提交，取回原任务。
+- 用户主动重新生成时，通过 POST /api/chat/runs 使用新的 client_request_id。沿用会话时指定 session_id 和对应 mode，按新一轮写入消息。旧任务和部分回复保留在历史中。重复提交 JD 补充信息时应注意 update 会追加内容。
+- MySQL 检查点、终态和取消事务遇到死锁或锁等待超时，在上下文有效期内最多重试两次。数据库重试不会重新调用执行服务。
+
+用 M052_EMPTY_TEST_DSN 指向新的空测试库，运行 go test -count=1 -v ./... 可运行取消、过期、迟到写入保护及重新提交测试。其他模块仍需各自独立的测试库。
 
 ## 分阶段迁移
 

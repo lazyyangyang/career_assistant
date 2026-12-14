@@ -18,6 +18,7 @@ import (
 )
 
 type runConfig struct {
+	queueTimeout                                   int
 	events                                         *runEvents
 	eventLimit, eventTTL                           int
 	enabled                                        bool
@@ -25,7 +26,7 @@ type runConfig struct {
 }
 
 func loadRuns() (runConfig, error) {
-	c := runConfig{eventLimit: 2000, eventTTL: 86400, perUser: 3, capacity: 100, concurrency: 2, lease: 60, timeout: 600}
+	c := runConfig{queueTimeout: 300, eventLimit: 2000, eventTTL: 86400, perUser: 3, capacity: 100, concurrency: 2, lease: 60, timeout: 600}
 	if v, ok := os.LookupEnv("CHAT_RUNS_ENABLED"); ok {
 		b, e := strconv.ParseBool(v)
 		if e != nil {
@@ -38,7 +39,7 @@ func loadRuns() (runConfig, error) {
 		p        *int
 		min, max int
 	}{
-		{"RUN_EVENT_LIMIT", &c.eventLimit, 100, 100000}, {"RUN_EVENT_TTL", &c.eventTTL, 60, 2592000},
+		{"RUN_QUEUE_TIMEOUT", &c.queueTimeout, 10, 86400}, {"RUN_EVENT_LIMIT", &c.eventLimit, 100, 100000}, {"RUN_EVENT_TTL", &c.eventTTL, 60, 2592000},
 		{"CHAT_RUNS_PER_USER", &c.perUser, 1, 100000}, {"CHAT_RUNS_CAPACITY", &c.capacity, 1, 1000000},
 		{"RUN_WORKER_CONCURRENCY", &c.concurrency, 1, 16}, {"RUN_LEASE_SECONDS", &c.lease, 30, 86400}, {"RUN_TIMEOUT", &c.timeout, 10, 86400},
 	} {
@@ -62,7 +63,7 @@ type runOutput struct {
 	Structured *string `json:"structured_json"`
 }
 
-func claimRun(ctx context.Context, db *sql.DB, worker string, lease int) (claimedRun, error) {
+func claimRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int) (claimedRun, error) {
 	j := claimedRun{worker: worker}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -70,7 +71,7 @@ func claimRun(ctx context.Context, db *sql.DB, worker string, lease int) (claime
 	}
 	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `SELECT id,user_id,session_id,assistant_message_id,attempt,input_json FROM chat_runs
- WHERE status='queued' AND cancel_requested=0 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
+ WHERE status='queued' AND cancel_requested=0 AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
 	if err != nil {
 		return j, err
 	}
@@ -82,7 +83,7 @@ func claimRun(ctx context.Context, db *sql.DB, worker string, lease int) (claime
 	return j, tx.Commit()
 }
 
-const ownsRun = " WHERE id=? AND worker_id=? AND attempt=? AND status='running' AND cancel_requested=0 AND lease_until>UNIX_TIMESTAMP()"
+const ownsRun = " WHERE id=? AND worker_id=? AND attempt=? AND status='running' AND lease_until>UNIX_TIMESTAMP()"
 
 var lostRun = errors.New("worker lost ownership")
 
@@ -106,12 +107,30 @@ func completeRun(ctx context.Context, db *sql.DB, j claimedRun, out runOutput, c
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = lockChat(ctx, tx, j.uid, j.sid); err != nil {
+		return err
+	}
+	var cancelled bool
+	err = tx.QueryRowContext(ctx, "SELECT cancel_requested FROM chat_runs"+ownsRun+" FOR UPDATE", j.id, j.worker, j.attempt).Scan(&cancelled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lostRun
+	}
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		out.Structured = nil
+		code = ""
+	}
 	if err = finishChatTurn(ctx, tx, j.uid, j.sid, j.reply, out.Text); err != nil {
 		return err
 	}
 	status := "succeeded"
 	if code != "" {
 		status = "failed"
+	}
+	if cancelled {
+		status = "cancelled"
 	}
 	if err = oneWrite(tx.ExecContext(ctx, `UPDATE chat_runs SET status=?,phase='saving',result_text=?,structured_json=?,error_code=NULLIF(?,''),lease_until=NULL`+ownsRun, status, out.Text, out.Structured, code, j.id, j.worker, j.attempt)); err != nil {
 		return err
@@ -178,25 +197,48 @@ func localExecutor(endpoint string) (runExecutor, error) {
 func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
 	defer cancel()
-	ticker := time.NewTicker(time.Duration(c.lease) * time.Second / 3)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	type result struct {
 		out runOutput
 		err error
 	}
 	done := make(chan result, 1)
-	go func() { out, e := exec(ctx, j.input, streamProgress(ctx, c.events, j)); done <- result{out, e} }()
+	var mu sync.Mutex
+	var partial strings.Builder
+	snapshot := func() string { mu.Lock(); defer mu.Unlock(); return partial.String() }
+	go func() {
+		publish := streamProgress(ctx, c.events, j)
+		if ctx.Err() != nil {
+			return
+		}
+		out, e := exec(ctx, j.input, func(token string) {
+			if ctx.Err() != nil {
+				return
+			}
+			mu.Lock()
+			partial.WriteString(token)
+			mu.Unlock()
+			publish(token)
+		})
+		done <- result{out, e}
+	}()
 	var out runOutput
 	code := ""
 loop:
 	for {
 		select {
 		case <-ticker.C:
-			beat, stop := context.WithTimeout(ctx, 5*time.Second)
-			err := oneWrite(db.ExecContext(beat, "UPDATE chat_runs SET lease_until=UNIX_TIMESTAMP()+?"+ownsRun, c.lease, j.id, j.worker, j.attempt))
+			beat, stop := context.WithTimeout(context.Background(), 4*time.Second)
+			cancelled, err := checkpoint(beat, db, j, c.lease, snapshot())
 			stop()
 			if err != nil {
 				return err
+			}
+			if cancelled {
+				cancel()
+				out.Text = snapshot()
+				break loop
 			}
 		case <-ctx.Done():
 			code = "run_timeout"
@@ -212,9 +254,13 @@ loop:
 			break loop
 		}
 	}
+	cancel()
+	if code != "" {
+		out.Text = snapshot()
+	}
 	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	if err := completeRun(save, db, j, out, code); err != nil {
+	if err := retryWrite(save, func() error { return completeRun(save, db, j, out, code) }); err != nil {
 		return err
 	}
 	if c.events != nil {
@@ -228,12 +274,13 @@ loop:
 
 func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
 	var wg sync.WaitGroup
+	wg.Go(func() { watchRuns(ctx, db, c) })
 	for range c.concurrency {
 		wg.Go(func() {
 			worker := newID()
 			for ctx.Err() == nil {
 				poll, cancel := context.WithTimeout(ctx, 5*time.Second)
-				j, err := claimRun(poll, db, worker, c.lease)
+				j, err := claimRun(poll, db, worker, c.lease, c.queueTimeout)
 				cancel()
 				if err == nil {
 					if executeRun(db, c, j, exec) != nil {

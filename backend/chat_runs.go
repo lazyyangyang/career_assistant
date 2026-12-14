@@ -96,6 +96,17 @@ func (a authAPI) runRoutes(m *http.ServeMux, c runConfig) {
 		var v runView
 		var err error
 		switch {
+		case r.Method == "POST" && r.PathValue("id") != "":
+			id := r.PathValue("id")
+			if !validID.MatchString(id) {
+				failure(w, 404, "任务不存在")
+				return
+			}
+			if _, e := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 16384)); e != nil {
+				failure(w, 413, "请求体过大")
+				return
+			}
+			v, err = stopRun(ctx, a.db, c, u.ID, id, true)
 		case r.Method == "POST":
 			if !c.enabled {
 				failure(w, 503, "任务执行服务尚未启用")
@@ -149,6 +160,7 @@ func (a authAPI) runRoutes(m *http.ServeMux, c runConfig) {
 		}
 	}, false)
 	m.Handle("POST /api/chat/runs", handler)
+	m.Handle("POST /api/chat/runs/{id}/cancel", handler)
 	m.Handle("GET /api/chat/runs", handler)
 	m.Handle("GET /api/chat/runs/{id}", handler)
 }
