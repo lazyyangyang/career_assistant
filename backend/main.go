@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -61,6 +62,23 @@ func main() {
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxLifetime(3 * time.Minute)
+	runs, err := loadRuns()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--worker" {
+		if !runs.enabled {
+			log.Fatal("CHAT_RUNS_ENABLED must be true")
+		}
+		execute, err := localExecutor(os.Getenv("RUN_EXECUTOR_URL"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		runWorker(ctx, db, runs, execute)
+		return
+	}
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8080"
@@ -69,7 +87,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := http.Server{Addr: addr, Handler: apiRoutes(db, auth), ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	server := http.Server{Addr: addr, Handler: configuredRoutes(db, auth, runs), ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("listening on %s", addr)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)

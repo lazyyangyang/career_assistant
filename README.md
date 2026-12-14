@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04 和 M05-1，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 和 M05-2，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -125,11 +125,43 @@ SOURCE migrations/004_chat_history.sql
 ### 供后续任务模块使用
 
 - beginChatTurn 在调用方事务中创建会话或锁定本人已有会话，校验简历和业务类型，按顺序写入用户消息、助手占位消息，并记录 pending_message_id。首条消息的前 40 个字符作为标题。
-- finishChatTurn 仅接受匹配当前占位消息的回复并清除待处理标记。两个函数都由调用方决定提交或回滚。M05-2 需要将任务受理、结束和失败状态与对应写入放在同一事务中。
-- 本阶段没有单独创建会话或写入消息的公共接口。任务、Worker、Redis 和 SSE 尚未接入。没有导入旧历史时，新库的会话列表为空。
+- finishChatTurn 仅接受匹配当前占位消息的回复并清除待处理标记。两个函数都由调用方决定提交或回滚。M05-2 已将任务受理、结束和失败状态与对应写入放在同一事务中。
+- 本阶段没有单独创建会话或写入消息的公共接口。任务和 Worker 见 M05-2。没有导入旧历史时，新库的会话列表为空。
 - attachments 暂为空数组，context_usage 和 generation_status 暂为 null。M06 与 M08 接入时需补充附件回读、引用释放及面试快照清理。
 
 设置 M051_EMPTY_TEST_DSN，指向单独的空库并带 parseTime=true。在 backend 运行 go test -count=1 -v ./...，测试会创建 001 至 004 的表及合成账号。不要与其他模块的测试库共用。
+
+## M05-2 异步聊天任务与 Worker
+
+目前仅供隔离联调。应用默认关闭受理，未配置执行服务时请保持关闭。在已完成 001 至 004 的独立 MySQL 测试库，从 backend 目录启动 MySQL 客户端执行一次。
+
+```sql
+SELECT DATABASE();
+SOURCE migrations/005_chat_runs.sql
+```
+
+API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。API 另需 JWT_SECRET。Worker 另需 RUN_EXECUTOR_URL，指向可信的本机 HTTP 服务，地址必须使用 127.0.0.1 或 [::1] 和明确端口，不跟随重定向。启动该服务后，在两个终端从 backend 分别运行 go run . 和 go run . --worker。
+
+执行服务接收 POST JSON，包含 request、history、agent_type、raw_jd、jd_version、resume_context、jd_context 和 end_interview。快照可能包含简历和完整聊天内容，只用合成数据联调。成功响应为 HTTP 200 JSON，result_text 为非空正文，structured_json 可为 null 或序列化后的 JSON 字符串。当前仓库未提供真实 AI 执行服务。执行服务故障返回 failed，错误码 executor_error。
+
+| 接口 | 说明 |
+| --- | --- |
+| POST /api/chat/runs | 提交普通文本任务，返回当前任务快照 |
+| GET /api/chat/runs/{id} | 查询本人任务，其他账号返回 404 |
+| GET /api/chat/runs?session_id=... | 返回本人会话最新一条任务组成的数组，无记录返回空数组 |
+
+请求示例（使用 M03 Bearer 令牌）
+
+```json
+{"client_request_id":"demo-001","mode":"new","agent_type":"jd","content":"招聘 Go 开发工程师"}
+```
+
+- 同账号相同请求 ID 和相同输入返回原任务，输入变化返回 409。删除会话会级联删除其任务，幂等范围以记录存续期为限。可选 agent_type 为 jd、resume、interview。followup 与 JD 的 update 需要 session_id。附件和项目面试尚未开放。
+- 受理事务锁定 chat_admission 单行，检查用户及总配额，原子保存消息、输入快照和任务。CHAT_RUNS_PER_USER 默认 3，CHAT_RUNS_CAPACITY 默认 100。配额统计 queued 和 running，超限返回 429。关闭开关仍允许读取已存在的任务。
+- Worker 使用 FOR UPDATE SKIP LOCKED 领取任务。RUN_WORKER_CONCURRENCY 默认每进程 2，范围 1 到 16。RUN_LEASE_SECONDS 默认 60，三分之一租期时续约。RUN_TIMEOUT 默认 600 秒。完成时校验 Worker、尝试次数和租期，原子更新任务与回复。
+- M05-3 再接入 Redis Streams 和 SSE。目前仅通过 GET 查询。M05-4 再处理取消、重试、队列超时和故障恢复。进程异常退出或写回失败可能留下占用配额并阻止删除的任务，当前不会自动接管。
+
+给 M052_EMPTY_TEST_DSN 指定独立空库并带 parseTime=true，运行 go test -count=1 -v ./... 会建立 001 至 005 的表。Windows 临时 MySQL 9.0.1 上另用本地 HTTP 替身、两个独立 Worker 各一个并发槽，验证 8 个合成任务各执行一次并写入历史。该结果不覆盖进程崩溃、真实模型或长时续约。
 
 ## 分阶段迁移
 

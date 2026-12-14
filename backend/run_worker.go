@@ -1,0 +1,241 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type runConfig struct {
+	enabled                                        bool
+	perUser, capacity, concurrency, lease, timeout int
+}
+
+func loadRuns() (runConfig, error) {
+	c := runConfig{perUser: 3, capacity: 100, concurrency: 2, lease: 60, timeout: 600}
+	if v, ok := os.LookupEnv("CHAT_RUNS_ENABLED"); ok {
+		b, e := strconv.ParseBool(v)
+		if e != nil {
+			return c, errors.New("invalid CHAT_RUNS_ENABLED")
+		}
+		c.enabled = b
+	}
+	for _, x := range []struct {
+		name     string
+		p        *int
+		min, max int
+	}{
+		{"CHAT_RUNS_PER_USER", &c.perUser, 1, 100000}, {"CHAT_RUNS_CAPACITY", &c.capacity, 1, 1000000},
+		{"RUN_WORKER_CONCURRENCY", &c.concurrency, 1, 16}, {"RUN_LEASE_SECONDS", &c.lease, 30, 86400}, {"RUN_TIMEOUT", &c.timeout, 10, 86400},
+	} {
+		if v, ok := os.LookupEnv(x.name); ok {
+			n, e := strconv.Atoi(v)
+			if e != nil || n < x.min || n > x.max {
+				return c, fmt.Errorf("invalid %s", x.name)
+			}
+			*x.p = n
+		}
+	}
+	return c, nil
+}
+
+type claimedRun struct {
+	id, uid, sid, reply, worker, input string
+	attempt                            int
+}
+type runOutput struct {
+	Text       string  `json:"result_text"`
+	Structured *string `json:"structured_json"`
+}
+
+func claimRun(ctx context.Context, db *sql.DB, worker string, lease int) (claimedRun, error) {
+	j := claimedRun{worker: worker}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return j, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `SELECT id,user_id,session_id,assistant_message_id,attempt,input_json FROM chat_runs
+ WHERE status='queued' AND cancel_requested=0 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
+	if err != nil {
+		return j, err
+	}
+	j.attempt++
+	_, err = tx.ExecContext(ctx, "UPDATE chat_runs SET status='running',worker_id=?,attempt=?,lease_until=UNIX_TIMESTAMP()+? WHERE id=?", worker, j.attempt, lease, j.id)
+	if err != nil {
+		return j, err
+	}
+	return j, tx.Commit()
+}
+
+const ownsRun = " WHERE id=? AND worker_id=? AND attempt=? AND status='running' AND cancel_requested=0 AND lease_until>UNIX_TIMESTAMP()"
+
+var lostRun = errors.New("worker lost ownership")
+
+func oneWrite(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return lostRun
+	}
+	return nil
+}
+
+func completeRun(ctx context.Context, db *sql.DB, j claimedRun, out runOutput, code string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = finishChatTurn(ctx, tx, j.uid, j.sid, j.reply, out.Text); err != nil {
+		return err
+	}
+	status := "succeeded"
+	if code != "" {
+		status = "failed"
+	}
+	if err = oneWrite(tx.ExecContext(ctx, `UPDATE chat_runs SET status=?,phase='saving',result_text=?,structured_json=?,error_code=NULLIF(?,''),lease_until=NULL`+ownsRun, status, out.Text, out.Structured, code, j.id, j.worker, j.attempt)); err != nil {
+		return err
+	}
+	if status == "succeeded" && out.Structured != nil {
+		var meta struct {
+			Agent string `json:"agent_type"`
+			End   bool   `json:"end_interview"`
+		}
+		if err = json.Unmarshal([]byte(j.input), &meta); err != nil {
+			return err
+		}
+		if meta.Agent == "jd" {
+			_, err = tx.ExecContext(ctx, "UPDATE chat_sessions SET jd_content=? WHERE id=? AND user_id=?", out.Structured, j.sid, j.uid)
+		} else if meta.Agent == "interview" && meta.End {
+			_, err = tx.ExecContext(ctx, "UPDATE chat_sessions SET feedback=?,status='completed' WHERE id=? AND user_id=?", out.Structured, j.sid, j.uid)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+type runExecutor func(context.Context, string) (runOutput, error)
+
+// The executor receives private snapshots. Keep the adapter local and reject redirects.
+func localExecutor(endpoint string) (runExecutor, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "http" || u.User != nil || (u.Hostname() != "127.0.0.1" && u.Hostname() != "::1") || u.Port() == "" {
+		return nil, errors.New("RUN_EXECUTOR_URL must be an HTTP loopback endpoint with an explicit port")
+	}
+	client := http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return func(ctx context.Context, input string) (runOutput, error) {
+		var out runOutput
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(input))
+		if err != nil {
+			return out, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		if err != nil {
+			return out, err
+		}
+		defer res.Body.Close()
+		invalid := errors.New("invalid executor response")
+		if res.StatusCode != 200 {
+			return out, invalid
+		}
+		buf, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
+		if err != nil || len(buf) > 2<<20 || json.Unmarshal(buf, &out) != nil || strings.TrimSpace(out.Text) == "" || len([]rune(out.Text)) > 100000 {
+			return runOutput{}, invalid
+		}
+		if out.Structured != nil && !json.Valid([]byte(*out.Structured)) {
+			return runOutput{}, invalid
+		}
+		return out, nil
+	}, nil
+}
+
+func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Duration(c.lease) * time.Second / 3)
+	defer ticker.Stop()
+	type result struct {
+		out runOutput
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { out, e := exec(ctx, j.input); done <- result{out, e} }()
+	var out runOutput
+	code := ""
+loop:
+	for {
+		select {
+		case <-ticker.C:
+			beat, stop := context.WithTimeout(ctx, 5*time.Second)
+			err := oneWrite(db.ExecContext(beat, "UPDATE chat_runs SET lease_until=UNIX_TIMESTAMP()+?"+ownsRun, c.lease, j.id, j.worker, j.attempt))
+			stop()
+			if err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			code = "run_timeout"
+			break loop
+		case r := <-done:
+			if ctx.Err() != nil {
+				code = "run_timeout"
+			} else if r.err != nil {
+				code = "executor_error"
+			} else {
+				out = r.out
+			}
+			break loop
+		}
+	}
+	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	return completeRun(save, db, j, out, code)
+}
+
+func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
+	var wg sync.WaitGroup
+	for range c.concurrency {
+		wg.Go(func() {
+			worker := newID()
+			for ctx.Err() == nil {
+				poll, cancel := context.WithTimeout(ctx, 5*time.Second)
+				j, err := claimRun(poll, db, worker, c.lease)
+				cancel()
+				if err == nil {
+					if executeRun(db, c, j, exec) != nil {
+						log.Print("run persistence or lease failure")
+					}
+					continue
+				}
+				if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+					log.Print("run claim failed")
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

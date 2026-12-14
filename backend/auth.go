@@ -66,11 +66,13 @@ type authAPI struct {
 	slots chan struct{}
 }
 
-func apiRoutes(db *sql.DB, c authConfig) http.Handler {
+func apiRoutes(db *sql.DB, c authConfig) http.Handler { return configuredRoutes(db, c, runConfig{}) }
+func configuredRoutes(db *sql.DB, c authConfig, runs runConfig) http.Handler {
 	a := authAPI{db, c, make(chan struct{}, 4)}
 	mux := routes(db, registrationHandler(db))
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)
+	a.runRoutes(mux, runs)
 	mux.Handle("POST /api/auth/login", protected(a.login))
 	mux.Handle("POST /api/auth/sessions/{sid}/refresh", protected(a.session))
 	mux.Handle("POST /api/auth/sessions/{sid}/logout", protected(a.session))
