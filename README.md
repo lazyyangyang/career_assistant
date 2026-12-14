@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-2，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-3，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -256,7 +256,25 @@ POST /api/attachments/uploads 使用 M03 Bearer 认证。提交 client_upload_id
 
 暂停时客户端中止当前请求。恢复时先查询服务端进度，只补传未确认的分片。分片请求时限为两分钟，流式校验期间不持有数据库行锁。发布前重新加锁检查状态。相同序号和内容可重传，内容冲突返回 409，超长返回 413，长度不足或摘要不符返回 422。
 
-M061_EMPTY_TEST_DSN 的 TestAttachmentMySQL/transfer 覆盖乱序续传、并发重传、重复完成和取消清理。当前仅将 finalize 任务写入 MySQL，整文件校验和解析由后续 M06-3 Worker 处理。尚未切换前端。
+M061_EMPTY_TEST_DSN 的 TestAttachmentMySQL/transfer 覆盖乱序续传、并发重传、重复完成和取消清理。完成接口仅将 finalize 任务写入 MySQL，整文件校验和解析由 M06-3 Worker 处理。尚未切换前端。
+
+## M06-3 原件合并与异步解析
+
+API 和附件 Worker 共用 006 表结构、MySQL 库和专用存储卷。仅在完成迁移的测试环境启用。分别为两个进程设置 MYSQL_DSN、CHAT_ATTACHMENTS_ENABLED=true、相同的 ATTACHMENT_STORAGE_ROOT 绝对路径和容量参数。从 backend 在独立终端启动附件 Worker。
+
+```powershell
+go run . --attachment-worker
+```
+
+附件 Worker 直接从 MySQL 领取任务，无需 Redis、聊天执行器或 JWT 密钥。每个进程一次处理一项，可启动多个进程。未启动时，完整上传将停在 verifying。
+
+1. finalize 按序读取分片，校验各片长度和整文件 SHA-256。发布时检查租约和上传版本，原件通过硬链接发布。若发布后数据库提交中断，重试先验证已有原件。上传状态变为 uploaded、释放预留和排入 parse 同事务提交，随后清理分片文件。
+2. parse 再次验证原件，在独立子进程中提取文本。按版本保存片段、页码或章节、覆盖范围与警告。上传成功仍可能解析失败，需独立检查 parse_status。
+3. 租约 30 秒，每 10 秒续期。租约过期可接管，最多领取四次。文件无效直接失败，暂时性错误可重试。合并与解析分别使用 120 秒任务预算。Windows 解析子进程通过 Job Object 限制为 512 MiB 和单进程，Linux/macOS 使用 Go 软内存限制。
+
+支持 UTF-8 TXT/MD、PDF 和 DOCX 正文与表格。最多提取 500 万字符、4096 段，每段最多 16384 字符。PDF 最多检查 500 页，全为空白时标记 needs_ocr，不执行 OCR。DOCX 最多 10000 个条目、单项 100 MiB、展开共 200 MiB。达到截断条件或含未提取结构时可返回 partial。旧 DOC、附件预览接口和聊天引用尚未接入。
+
+使用 M061_EMPTY_TEST_DSN 独立空库运行 go test -count=1 -v ./...，TestAttachmentMySQL/leases 覆盖过期接管、取消、重试上限与版本写入。解析库与 Python 不同，复杂版面、字体和图片的提取结果可能不同。
 
 ## 分阶段迁移
 

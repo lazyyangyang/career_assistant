@@ -303,4 +303,5 @@ func TestAttachmentMySQL(t *testing.T) {
 			t.Fatal("leftover", err)
 		}
 	})
+	t.Run("leases", func(t *testing.T) { uid, _ := account("leases"); checkFileLeases(t, db, service, uid) })
 }

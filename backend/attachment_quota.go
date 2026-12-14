@@ -133,10 +133,12 @@ func (a authAPI) uploadInit(service *attachments) http.Handler {
 	}, false)
 }
 
+var attachmentMedia = map[string]string{".txt": "text/plain", ".md": "text/markdown", ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+
 func supportedUpload(name, media string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
-	types := map[string]string{".txt": "text/plain", ".md": "text/markdown", ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
-	expected, ok := types[ext]
+
+	expected, ok := attachmentMedia[ext]
 	if !ok {
 		return false
 	}

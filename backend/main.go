@@ -41,6 +41,14 @@ func routes(db pinger, register http.Handler) *http.ServeMux {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--attachment-parse" {
+		// Bound a child even if the supervising worker exits unexpectedly.
+		time.AfterFunc(120*time.Second, func() { os.Exit(2) })
+		if limitParser() != nil || emitDocument(os.Stdin, os.Args[2], os.Stdout) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--resume-pdf" {
 		if extractPDF() != nil {
 			os.Exit(1)
@@ -62,6 +70,20 @@ func main() {
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxLifetime(3 * time.Minute)
+	if len(os.Args) == 2 && os.Args[1] == "--attachment-worker" {
+		files, err := loadAttachments()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if files == nil {
+			log.Fatal("CHAT_ATTACHMENTS_ENABLED must be true")
+		}
+		defer files.store.root.Close()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		runFileWorker(ctx, db, files)
+		return
+	}
 	runs, err := loadRuns()
 	if err != nil {
 		log.Fatal(err)
