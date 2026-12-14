@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -206,6 +206,41 @@ RUN_QUEUE_TIMEOUT 默认 300 秒，允许 10 至 86400 秒。运行中的 Worker
 - MySQL 检查点、终态和取消事务遇到死锁或锁等待超时，在上下文有效期内最多重试两次。数据库重试不会重新调用执行服务。
 
 用 M052_EMPTY_TEST_DSN 指向新的空测试库，运行 go test -count=1 -v ./... 可运行取消、过期、迟到写入保护及重新提交测试。其他模块仍需各自独立的测试库。
+
+## M06-1 附件元数据、本地存储与配额
+
+上传初始化默认关闭。仅在已完成 001 至 005 的独立测试库中，从 backend 目录启动 MySQL 客户端执行一次。
+
+```sql
+SELECT DATABASE();
+SOURCE migrations/006_attachments.sql
+```
+
+迁移创建七张业务表，覆盖原件、上传、分片、处理任务、文本段、消息引用和附件聊天请求。另有 attachment_admission 单行锁表，供共用数据库和存储卷的 API 实例串行预留空间。此锁独立于聊天任务受理锁。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| CHAT_ATTACHMENTS_ENABLED | false | 打开初始化接口，关闭时已登录请求返回 503 |
+| ATTACHMENT_STORAGE_ROOT | .attachment-data | 默认相对服务工作目录，多个进程请指向同一专用绝对路径 |
+| ATTACHMENT_MIN_FREE_BYTES | 268435456 | 保留 256 MiB 磁盘空间 |
+| ATTACHMENT_LIMITS | 下表所列字段 | JSON 对象，可覆盖部分字段 |
+
+| 字段 | 默认值 |
+| --- | --- |
+| document_bytes | 104857600（100 MiB） |
+| user_bytes | 1073741824（1 GiB） |
+| active_uploads_per_user | 4 |
+| chunk_bytes | 4194304（4 MiB） |
+| upload_ttl_seconds | 86400（24 小时） |
+
+POST /api/attachments/uploads 使用 M03 Bearer 认证。提交 client_upload_id、filename、size_bytes、sha256（64 位小写十六进制）和可选 declared_media_type。当前接受 TXT、MD、PDF、DOCX 的上传声明。声明校验不能证明实际文件类型。旧 DOC 尚未开放。
+
+- 201 返回上传和附件 ID、分片参数、过期时间及确认进度。同账号相同请求编号和元数据重放不会再次占用配额。改用同一编号提交不同文件返回 409，过期返回 410。
+- 账号用量包括未删除的已上传文件、未过期的上传预留、校验中预留。文件或账号超限返回 413，格式不支持返回 415，参数无效返回 422，活跃数量超限返回 429。磁盘不足返回 503。
+- 磁盘检查按全部活跃预留和新请求的两倍估算分片及合并空间，再加最低剩余空间。该检查不阻止其他应用写入同一磁盘。存储卷须支持同目录硬链接。文件名只作元数据，磁盘键由服务端 ID 和序号生成。
+- 本阶段初始化只创建记录，尚不能通过 HTTP 发送分片。暂未接入解析、清理及聊天引用。到期后上传预留不再计入配额，记录仍保留。分片和续传见后续 M06-2。
+
+设置 M061_EMPTY_TEST_DSN 指向独立空库，进入 backend 运行 go test -count=1 -v ./...。测试会创建 001 至 006 的表。Windows 本地临时目录验证并发写入和 SHA-256 校验，MySQL 验证初始化幂等与配额并发。跨账号争用磁盘测试使用模拟剩余字节数。
 
 ## 分阶段迁移
 

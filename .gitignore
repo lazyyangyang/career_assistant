@@ -4,3 +4,5 @@
 *.exe
 *.test
 coverage.out
+/.attachment-data/
+/backend/.attachment-data/

@@ -68,8 +68,12 @@ type authAPI struct {
 
 func apiRoutes(db *sql.DB, c authConfig) http.Handler { return configuredRoutes(db, c, runConfig{}) }
 func configuredRoutes(db *sql.DB, c authConfig, runs runConfig) http.Handler {
+	return appRoutes(db, c, runs, nil)
+}
+func appRoutes(db *sql.DB, c authConfig, runs runConfig, files *attachments) http.Handler {
 	a := authAPI{db, c, make(chan struct{}, 4)}
 	mux := routes(db, registrationHandler(db))
+	mux.Handle("POST /api/attachments/uploads", a.uploadInit(files))
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)
 	a.runRoutes(mux, runs)

@@ -94,7 +94,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := http.Server{Addr: addr, Handler: configuredRoutes(db, auth, runs), ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	files, err := loadAttachments()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if files != nil {
+		defer files.store.root.Close()
+	}
+	server := http.Server{Addr: addr, Handler: appRoutes(db, auth, runs, files), ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("listening on %s", addr)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
