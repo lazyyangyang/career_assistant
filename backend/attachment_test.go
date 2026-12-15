@@ -318,4 +318,5 @@ func TestAttachmentMySQL(t *testing.T) {
 		checkSnapshots(t, db, cfg, service, uid, tok, token)
 	})
 	t.Run("index storage", func(t *testing.T) { uid, _ := account("indexstorage"); checkIndexStorage(t, db, uid, a) })
+	t.Run("index worker", func(t *testing.T) { uid, _ := account("indexworker"); checkIndexWorker(t, db, uid) })
 }

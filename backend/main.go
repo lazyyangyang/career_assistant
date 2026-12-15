@@ -76,6 +76,16 @@ func main() {
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxLifetime(3 * time.Minute)
+	if len(os.Args) == 2 && os.Args[1] == "--interview-index-worker" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		worker, err := loadIndexWorker(ctx, db)
+		if err != nil {
+			log.Fatal(err)
+		}
+		worker.run(ctx)
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--attachment-worker" {
 		files, err := loadAttachments()
 		if err != nil {

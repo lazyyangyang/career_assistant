@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3c，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3d，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -455,7 +455,7 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `POST /api/interviews/preparations` 需要登录，JSON 上限 1 MiB。传入 `client_request_id`、`resume_id`、`resume_version`、可选的 `jd_context` 对象及 1 至 5 项不重复的 `materials`。每项提供 `attachment_id` 和 `result_version`。部分解析还需明确提交同版本的 `accepted_partial_version`。
 - 同一用户以同一请求 ID 和相同清单重试会返回原快照，清单变化返回 409。会话、快照和资料引用在一个事务内保存。快照保存确认时的简历正文、岗位信息、资料元数据、端点和检索配置，不保存模型密钥或附件全文。
 - `GET /api/interviews/preparations/by-request/{request_id}` 未找到时返回 null。`GET /api/interviews/{session_id}/snapshot` 仅返回本人快照。关闭项目开关后仍可查询和删除历史。资料版本过期时返回 invalidated 和失效列表。
-- `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。尚未接入索引任务、检索与执行，普通面试入口不能继续项目会话。
+- `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。准备页尚未接入索引任务、检索与执行，普通面试入口不能继续项目会话。
 
 附件关联会话查询包含项目引用。引用期间禁止删除或过期清理原件。删除会话会级联删除快照与引用，最后一条聊天或面试引用解除后重新计算保留期。
 
@@ -463,7 +463,7 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 
 `interview_chunks.go` 实现 `source-slices-v1`。输入为同一附件解析版本按序排列的片段、可选的解析字符总数和准备快照中的 config。每个片段单独切分，按 Unicode 码点记录从零开始、左闭右开的原文区间，保留页码、章节和片段 ID。仅跳过全空白块，保留其他块的原始空白并对 UTF-8 原文计算 SHA-256。
 
-默认每块 1200 个字符，单块最多 16000 字节，每份资料最多 512 块。超限、来源顺序或字符总数异常时整份失败。分块函数尚未接入索引 Worker，不写入向量或调用模型。可在 backend 运行 `go test -run 'TestInterviewSourceSlices|TestInterviewChunkFailures' .` 验证。
+默认每块 1200 个字符，单块最多 16000 字节，每份资料最多 512 块。超限、来源顺序或字符总数异常时整份失败。分块函数由索引 Worker 调用，函数本身不写入向量或调用模型。可在 backend 运行 `go test -run 'TestInterviewSourceSlices|TestInterviewChunkFailures' .` 验证。
 
 
 ## M08-3b MySQL 向量及索引存储
@@ -474,7 +474,7 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `interview_index_chunks` 按索引 ID 和序号保存正文、SHA-256、来源 JSON 和向量。`vector_data` 为小端 IEEE 754 binary64 的 BLOB，每维 8 字节，支持 1 至 4096 维。拒绝全零、非有限数和维数不匹配的向量。摘要以 Go 的序列化格式计算，旧 SQLite 索引不能直接复制。
 - 分批写入只对持有效租约的当前任务开放。发布时重读来源，校验分块和向量清单，原子更新为 ready。内部读取在同一数据库快照内检查归属、解析版本、配置、状态、数量与摘要。未通过校验时不返回部分数据。
 
-本阶段仅实现存储层。测试使用合成向量和临时 MySQL 库。任务领取、Worker 和索引 HTTP 接口仍待接入。可为 `M061_EMPTY_TEST_DSN` 指定独立空测试库（含 `parseTime=true`），运行 `go test -count=1 -run '^TestAttachmentMySQL$' -v .` 验证从 001 至 008 的迁移和存储行为。
+本阶段仅实现存储层。测试使用合成向量和临时 MySQL 库。可为 `M061_EMPTY_TEST_DSN` 指定独立空测试库（含 `parseTime=true`），运行 `go test -count=1 -run '^TestAttachmentMySQL$' -v .` 验证从 001 至 008 的迁移和存储行为。
 
 
 ## M08-3c Embedding 客户端
@@ -485,7 +485,19 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - 在 `INTERVIEW_RETRIEVAL` JSON 中设置 `embedding_model` 和 `embedding_dimensions`（1 至 4096）。`embedding_batch_size` 默认 10（1 至 64），`embedding_input_bytes` 默认每条 16000 字节，`timeout_seconds` 默认每批 30 秒（1 至 300）。模型、端点、维数和分块配置须与索引一致。
 - 每批请求前可续租，响应按 index 还原输入顺序，整批校验通过后才交给存储层。拒绝缺失或重复序号、维数不符、非数字、非有限值及全零向量。任一批失败立即停止，已暂存的批次仍不可检索。
 
-在 backend 运行 `go test -count=1 -run '^TestEmbedding' .` 可用本地 HTTP 替身验证客户端。M08-3b 的临时库测试也使用该替身验证向量入库和回读。本阶段未接入索引 Worker、任务入口和真实向量服务。
+在 backend 运行 `go test -count=1 -run '^TestEmbedding' .` 可用本地 HTTP 替身验证客户端。M08-3b 的临时库测试也使用该替身验证向量入库和回读。真实向量服务未联调。
+
+
+## M08-3d 独立项目资料索引 Worker
+
+在已完成 001 至 008 迁移的 MySQL 测试库中验证。为独立进程配置 `MYSQL_DSN`、`INTERVIEW_PROJECT_ENABLED=true`、`INTERVIEW_INDEX_ENABLED=true`，按 M08-3c 设置向量服务和 `INTERVIEW_RETRIEVAL`，然后在 backend 目录执行 `go run . --interview-index-worker`。两个开关默认关闭。此进程使用 MySQL 任务表，无需 Redis、聊天任务开关或附件存储目录。只应在允许将资料片段发送给所配向量服务的环境中启动。
+
+- 每个进程一次处理一项任务。使用 `FOR UPDATE SKIP LOCKED` 领取排队或租约过期的任务。共用任务表的各实例应保持相同索引配置，配置或解析版本不匹配的任务会被标记为 stale。
+- 每批请求前续租，租约长度为 `timeout_seconds` 加 15 秒。调用模型时已释放数据库事务。每批暂存和最终发布均核对任务代次与租约，已失去租约的进程不能再清除新批次。发布前核对来源与全部分块。
+- `INTERVIEW_RETRIEVAL` 中的 `index_timeout_seconds` 默认 600 秒，`max_attempts` 默认 3 次，包含首次领取和故障接管。临时故障及构建超时在预算内重新排队，来源或向量校验失败直接终止。只保存允许的错误码。
+- Ctrl+C 停机或进程中断后，未发布数据不可用于检索。租约过期后其他实例可以清除暂存批次并从头重建。已完成的上游调用可能重复计费。
+
+M08-3b 的完整临时库测试会编译并启动独立 Worker，通过本地 HTTP 替身模拟中断与接管。当前仅处理已有任务，面向准备页的索引受理、状态查询和显式重试接口待 M08-3e 接入。
 
 
 ## 分阶段迁移
