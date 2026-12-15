@@ -15,6 +15,8 @@ import (
 )
 
 type attachmentLimits struct {
+	Files     int   `json:"files_per_message"`
+	Message   int64 `json:"message_bytes"`
 	Document  int64 `json:"document_bytes"`
 	User      int64 `json:"user_bytes"`
 	Active    int64 `json:"active_uploads_per_user"`
@@ -244,11 +246,11 @@ func (s *attachments) reserve(ctx context.Context, db *sql.DB, uid string, in up
 }
 
 func fileLimits() (attachmentLimits, error) {
-	limits := attachmentLimits{100 << 20, 1 << 30, 4, 4 << 20, 604800, 86400}
+	limits := attachmentLimits{5, 200 << 20, 100 << 20, 1 << 30, 4, 4 << 20, 604800, 86400}
 	if raw := os.Getenv("ATTACHMENT_LIMITS"); raw != "" {
 		d := json.NewDecoder(strings.NewReader(raw))
 		d.DisallowUnknownFields()
-		if d.Decode(&limits) != nil || d.Decode(new(any)) != io.EOF || limits.Retention <= 0 || limits.Document <= 0 || limits.User <= 0 || limits.Active <= 0 || limits.Chunk <= 0 || limits.Lifetime <= 0 || limits.Lifetime > 31536000 || (limits.Document-1)/limits.Chunk >= 1<<32-1 {
+		if d.Decode(&limits) != nil || d.Decode(new(any)) != io.EOF || limits.Files <= 0 || limits.Message <= 0 || limits.Retention <= 0 || limits.Document <= 0 || limits.User <= 0 || limits.Active <= 0 || limits.Chunk <= 0 || limits.Lifetime <= 0 || limits.Lifetime > 31536000 || (limits.Document-1)/limits.Chunk >= 1<<32-1 {
 			return limits, errors.New("invalid ATTACHMENT_LIMITS")
 		}
 	}

@@ -29,6 +29,7 @@ func lockChat(ctx context.Context, tx *sql.Tx, uid, sid string) (lockedChat, err
 }
 
 type chatInput struct {
+	WithFiles                           bool
 	SessionID, Agent, ResumeID, Content string
 	JD                                  *string
 }
@@ -40,7 +41,7 @@ type chatTurn struct {
 // admission, or roll back all writes together on any error.
 func beginChatTurn(ctx context.Context, tx *sql.Tx, uid string, in chatInput) (chatTurn, error) {
 	var turn chatTurn
-	if strings.TrimSpace(in.Content) == "" || (in.Agent != "jd" && in.Agent != "resume" && in.Agent != "interview") {
+	if !in.WithFiles && strings.TrimSpace(in.Content) == "" || (in.Agent != "jd" && in.Agent != "resume" && in.Agent != "interview") {
 		return turn, errChatConflict
 	}
 	sid := in.SessionID
@@ -57,6 +58,9 @@ func beginChatTurn(ctx context.Context, tx *sql.Tx, uid string, in chatInput) (c
 			resume = &id
 		}
 		title := []rune(in.Content)
+		if strings.TrimSpace(in.Content) == "" {
+			title = []rune("附件分析")
+		}
 		if len(title) > 40 {
 			title = title[:40]
 		}

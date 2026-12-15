@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-4，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-5，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -127,7 +127,7 @@ SOURCE migrations/004_chat_history.sql
 - beginChatTurn 在调用方事务中创建会话或锁定本人已有会话，校验简历和业务类型，按顺序写入用户消息、助手占位消息，并记录 pending_message_id。首条消息的前 40 个字符作为标题。
 - finishChatTurn 仅接受匹配当前占位消息的回复并清除待处理标记。两个函数都由调用方决定提交或回滚。M05-2 已将任务受理、结束和失败状态与对应写入放在同一事务中。
 - 本阶段没有单独创建会话或写入消息的公共接口。任务和 Worker 见 M05-2。没有导入旧历史时，新库的会话列表为空。
-- attachments 暂为空数组，context_usage 和 generation_status 暂为 null。M06 与 M08 接入时需补充附件回读、引用释放及面试快照清理。
+- M06-5 已接入附件历史回读和引用释放。面试快照清理待 M08 接入。
 
 设置 M051_EMPTY_TEST_DSN，指向单独的空库并带 parseTime=true。在 backend 运行 go test -count=1 -v ./...，测试会创建 001 至 004 的表及合成账号。不要与其他模块的测试库共用。
 
@@ -156,7 +156,7 @@ API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。A
 {"client_request_id":"demo-001","mode":"new","agent_type":"jd","content":"招聘 Go 开发工程师"}
 ```
 
-- 同账号相同请求 ID 和相同输入返回原任务，输入变化返回 409。删除会话会级联删除其任务，幂等范围以记录存续期为限。可选 agent_type 为 jd、resume、interview。followup 与 JD 的 update 需要 session_id。附件和项目面试尚未开放。
+- 同账号相同请求 ID 和相同输入返回原任务，输入变化返回 409。删除会话会级联删除其任务，幂等范围以记录存续期为限。可选 agent_type 为 jd、resume、interview。followup 与 JD 的 update 需要 session_id。附件配置见 M06-5。项目面试尚未开放。
 - 受理事务锁定 chat_admission 单行，检查用户及总配额，原子保存消息、输入快照和任务。CHAT_RUNS_PER_USER 默认 3，CHAT_RUNS_CAPACITY 默认 100。配额统计 queued 和 running，超限返回 429。关闭开关仍允许读取已存在的任务。
 - Worker 使用 FOR UPDATE SKIP LOCKED 领取任务。RUN_WORKER_CONCURRENCY 默认每进程 2，范围 1 到 16。RUN_LEASE_SECONDS 默认 60，每秒检查并续约。RUN_TIMEOUT 默认 600 秒。完成时校验 Worker、尝试次数和租期，原子更新任务与回复。
 - 实时观察见 M05-3。取消、重试和超时处理见 M05-4。
@@ -232,6 +232,8 @@ SOURCE migrations/006_attachments.sql
 | active_uploads_per_user | 4 |
 | chunk_bytes | 4194304（4 MiB） |
 | upload_ttl_seconds | 86400（24 小时） |
+| files_per_message | 5 |
+| message_bytes | 209715200（200 MiB） |
 | unlinked_ttl_seconds | 604800（7 天） |
 
 POST /api/attachments/uploads 使用 M03 Bearer 认证。提交 client_upload_id、filename、size_bytes、sha256（64 位小写十六进制）和可选 declared_media_type。当前接受 TXT、MD、PDF、DOCX 的上传声明。声明校验不能证明实际文件类型。旧 DOC 尚未开放。
@@ -290,7 +292,7 @@ go run . --attachment-worker
 | POST /retry | 未受引用保护的解析失败附件可重试，返回 202 和新 generation，由附件 Worker 处理 |
 | DELETE 根路径 | 正在处理或被引用时返回 409。成功返回 204，清除文本和原件，保留删除标记以便补清文件 |
 
-当前引用保护检查 chat_message_attachments。附件聊天写入与解除引用后的保留期刷新将在 M06-5 接入。面试快照和索引表尚未迁移，接入前需补齐引用保护。
+当前引用保护检查 chat_message_attachments。附件聊天写入与保留期刷新见 M06-5。面试快照和索引表尚未迁移，接入前需补齐引用保护。
 
 从 backend 使用与 API 一致的 MYSQL_DSN 和专用 ATTACHMENT_STORAGE_ROOT。先执行只读预览，核对数据库、目录、过期数、配额修复数、缺失原件和待删除文件数量。不同数据库不得共用附件根目录，旧的无记录目录可能被视为孤立文件。
 
@@ -301,6 +303,28 @@ go run . --maintain-attachments
 仅在确认目标和清理范围后才可追加 --execute --confirm-database "<预览中的 database>" --confirm-root "<预览中的 root>"。未设置定时任务。上传过期按 expires_at 判断，已上传或失败且未关联的附件按 updated_at 计算，默认保留七天。跳过有聊天引用、排队或运行中任务的附件。先提交删除标记，再清理对应文件。重复运行可补清中断后残留的原件。维护只识别服务端约定的文件名，跳过符号链接。
 
 设置 M061_EMPTY_TEST_DSN 指向独立空库后，go test -count=1 -v ./... 中的 TestAttachmentMySQL/management 验证账号隔离、原件下载、分页、引用保护和清理幂等。
+
+## M06-5 聊天任务中的附件全文
+
+使用 001 至 006 的 MySQL 表、Redis、附件 Worker 和聊天 Worker。附件上传与模型容量独立。GET /api/attachments/capabilities 需要登录，返回格式、上传限制和全文模式可用性。该接口检查配置，不探测执行器、模型或 Worker 在线状态。
+
+在 API 和聊天 Worker 上统一配置 CHAT_ATTACHMENTS_ENABLED=true、OPENAI_MODEL、OPENAI_BASE_URL、ATTACHMENT_VERIFIED_MODEL、ATTACHMENT_VERIFIED_BASE_URL。仅在实际核验提供方容量后填写对应模型与端点，并设置 ATTACHMENT_CONTEXT_TOKENS（默认 0，关闭）大于 ATTACHMENT_OUTPUT_TOKENS（默认 2048）。端点不得含凭证、查询串或片段。Worker 执行前复核已保存的模型、端点与预算。
+
+POST /api/chat/runs 支持 JD、简历和普通模拟面试。沿用原请求字段，增加以下可选字段。
+
+| 字段 | 约束 |
+| --- | --- |
+| attachment_ids | 有序且不重复，默认每条最多 5 个，原件合计不超过 200 MiB |
+| attachment_versions | 附件 ID 到当前 result_version 的映射，须与 ID 列表完全对应 |
+| accepted_partial_versions | 对部分解析结果逐个确认具体版本 |
+| history_attachment_message_id | 仅可引用本人当前会话中已有附件的用户消息，与新附件互斥 |
+| context_mode | 仅支持 full_text |
+
+可单独发送附件。结束面试须另发一轮。超预算时整轮回滚，不截断附件。任务、消息与附件引用在同一事务写入。聊天历史返回来源、context_usage 和 generation_status，SSE 通过 attachment_context 返回同一份来源与用量，不含附件正文。删除最后一个关联会话后重新计算原件保留期。
+
+执行器收到的 input_json 快照包含 attachment_messages（按顺序排列的 role/content 数组，用户问题在最后）、attachment_usage、verified_model 和 verified_endpoint。执行器须按此消息顺序调用对应模型，并遵守 reserved_output_tokens 上限。估算使用 UTF-8 字节数加消息开销。JD 新建和更新会把附件数据计入 raw_jd，累计上限 50000 字符，单独保存 attachment_extraction 预算。快照含敏感全文，避免记录请求体。
+
+使用 M061_EMPTY_TEST_DSN 指向独立空库运行 TestAttachmentMySQL/chat。Windows 本地使用合成资料和 HTTP 执行器替身验证 Go 聊天任务、SSE 和引用释放。真实模型、浏览器和 Python 旧版同步流入口未覆盖。全文模式不提供向量检索。
 
 ## 分阶段迁移
 

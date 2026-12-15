@@ -91,7 +91,7 @@ func TestAttachmentConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.store.root.Close()
-	if s.limits != (attachmentLimits{100 << 20, 1 << 30, 4, 4 << 20, 604800, 86400}) {
+	if s.limits != (attachmentLimits{5, 200 << 20, 100 << 20, 1 << 30, 4, 4 << 20, 604800, 86400}) {
 		t.Fatal(s.limits)
 	}
 	if !supportedUpload("a.MD", "text/plain; charset=utf-8") || supportedUpload("b.txt", "application/pdf") || supportedUpload("c.doc", "") {
@@ -139,7 +139,7 @@ func TestAttachmentMySQL(t *testing.T) {
 	}
 	a, token := account("alice")
 	b, _ := account("bob")
-	service := &attachments{testStore(t), attachmentLimits{10, 12, 2, 4, 604800, 3600}}
+	service := &attachments{testStore(t), attachmentLimits{5, 200 << 20, 10, 12, 2, 4, 604800, 3600}}
 	free := uint64(24)
 	service.store.free = func(string) (uint64, error) { return free, nil }
 	h := appRoutes(db, cfg, runConfig{}, service)
@@ -308,4 +308,5 @@ func TestAttachmentMySQL(t *testing.T) {
 		uid, tok := account("manage")
 		checkFileManagement(t, db, service, h, uid, tok, token)
 	})
+	t.Run("chat", func(t *testing.T) { uid, _ := account("filechat"); checkAttachmentChat(t, db, service, uid, a) })
 }

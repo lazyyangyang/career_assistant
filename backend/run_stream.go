@@ -77,6 +77,10 @@ func (a authAPI) observe(events *runEvents) http.HandlerFunc {
 			return
 		}
 		v, err := readRun(initial, a.db, u.ID, "id=?", id)
+		var usage []byte
+		if err == nil {
+			err = a.db.QueryRowContext(initial, "SELECT JSON_EXTRACT(input_json,'$.attachment_usage') FROM chat_runs WHERE id=? AND user_id=?", id, u.ID).Scan(&usage)
+		}
 		stop()
 		if errors.Is(err, sql.ErrNoRows) {
 			failure(w, 404, "任务不存在")
@@ -90,6 +94,9 @@ func (a authAPI) observe(events *runEvents) http.HandlerFunc {
 		w.Header().Set("X-Accel-Buffering", "no")
 		s := eventWriter{w, http.NewResponseController(w)}
 		defer s.ctl.SetWriteDeadline(time.Time{})
+		if len(usage) > 0 && s.send("", "attachment_context", json.RawMessage(usage)) != nil {
+			return
+		}
 		empty := struct{}{}
 		fail := func() { _ = s.send("", "unavailable", empty) }
 		finish := func() {

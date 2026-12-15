@@ -208,6 +208,10 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 	var partial strings.Builder
 	snapshot := func() string { mu.Lock(); defer mu.Unlock(); return partial.String() }
 	go func() {
+		if !canExecuteFiles(j.input) {
+			done <- result{err: unverifiedModel}
+			return
+		}
 		publish := streamProgress(ctx, c.events, j)
 		if ctx.Err() != nil {
 			return
@@ -300,4 +304,33 @@ func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
 		})
 	}
 	wg.Wait()
+}
+func canExecuteFiles(input string) bool {
+	var v struct {
+		Model    string `json:"verified_model"`
+		Endpoint string `json:"verified_endpoint"`
+		Usage    *struct {
+			Input  int `json:"estimated_input_tokens"`
+			Output int `json:"reserved_output_tokens"`
+		} `json:"attachment_usage"`
+		Extraction *modelBudget `json:"attachment_extraction"`
+	}
+	if json.Unmarshal([]byte(input), &v) != nil {
+		return false
+	}
+	if v.Usage == nil && v.Extraction == nil {
+		return true
+	}
+	b, total, ok := verifiedBudget()
+	if !ok {
+		return false
+	}
+	valid := func(model, endpoint string, in, out int) bool {
+		return b.Model == model && b.Endpoint == endpoint && out == b.Output && in > 0 && in <= total-out
+	}
+	if v.Usage != nil && !valid(v.Model, v.Endpoint, v.Usage.Input, v.Usage.Output) {
+		return false
+	}
+	e := v.Extraction
+	return e == nil || valid(e.Model, e.Endpoint, e.Input, e.Output)
 }

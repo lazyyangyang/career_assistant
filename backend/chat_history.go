@@ -92,7 +92,12 @@ func listChatSessions(ctx context.Context, db *sql.DB, uid string) ([]chatSessio
 
 // A single snapshot distinguishes a missing session from an empty one.
 func listChatMessages(ctx context.Context, db *sql.DB, uid, sid string) ([]chatMessage, error) {
-	rows, err := db.QueryContext(ctx, `SELECT m.id,m.role,m.content,m.created_at,m.updated_at
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.role,m.content,m.created_at,m.updated_at
  FROM chat_sessions s LEFT JOIN chat_messages m ON m.session_id=s.id
  WHERE s.user_id=? AND s.id=? ORDER BY m.ordinal`, uid, sid)
 	if err != nil {
@@ -118,7 +123,49 @@ func listChatMessages(ctx context.Context, db *sql.DB, uid, sid string) ([]chatM
 	if !found {
 		return nil, sql.ErrNoRows
 	}
-	return out, nil
+	if len(out) > 0 {
+		installed, e := hasFileLinks(ctx, tx)
+		if e != nil {
+			return nil, e
+		}
+		if installed {
+			links, e := tx.QueryContext(ctx, `SELECT m.id,c.snapshot,JSON_EXTRACT(r.input_json,'$.attachment_usage'),r.status
+ FROM chat_messages m JOIN chat_message_attachments c ON c.message_id=m.id
+ LEFT JOIN chat_runs r ON r.user_message_id=m.id AND r.session_id=m.session_id AND r.user_id=?
+ WHERE m.session_id=? ORDER BY m.ordinal,c.ordinal`, uid, sid)
+			if e != nil {
+				return nil, e
+			}
+			defer links.Close()
+			byID := map[string]*chatMessage{}
+			for i := range out {
+				byID[out[i].ID] = &out[i]
+			}
+			for links.Next() {
+				var id string
+				var snapshot, usage []byte
+				var status *string
+				if e = links.Scan(&id, &snapshot, &usage, &status); e != nil {
+					return nil, e
+				}
+				msg := byID[id]
+				msg.Attachments = append(msg.Attachments, json.RawMessage(snapshot))
+				msg.ContextUsage = usage
+				msg.GenerationStatus = status
+			}
+			if e = links.Err(); e != nil {
+				return nil, e
+			}
+		}
+	}
+	return out, tx.Commit()
+}
+
+// M04 and M05 databases can serve history before migration 006.
+func hasFileLinks(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var installed bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='chat_message_attachments')").Scan(&installed)
+	return installed, err
 }
 
 func deleteChat(ctx context.Context, db *sql.DB, uid, sid string) error {
@@ -134,8 +181,40 @@ func deleteChat(ctx context.Context, db *sql.DB, uid, sid string) error {
 	if s.pending.Valid {
 		return errChatBusy
 	}
+	installed, err := hasFileLinks(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var linked []string
+	if installed {
+		rows, e := tx.QueryContext(ctx, `SELECT a.id FROM attachments a JOIN chat_message_attachments c ON c.attachment_id=a.id JOIN chat_messages m ON m.id=c.message_id WHERE m.session_id=? AND a.user_id=? ORDER BY a.id FOR UPDATE`, sid, uid)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if e = rows.Scan(&id); e != nil {
+				return e
+			}
+			if len(linked) == 0 || linked[len(linked)-1] != id {
+				linked = append(linked, id)
+			}
+		}
+		if e = rows.Err(); e != nil {
+			return e
+		}
+	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM chat_sessions WHERE user_id=? AND id=?", uid, sid); err != nil {
 		return err
+	}
+	// The cascade removed only this session's links. Start retention on last release.
+	for _, id := range linked {
+		_, err = tx.ExecContext(ctx, `UPDATE attachments SET updated_at=CURRENT_TIMESTAMP(6)
+ WHERE id=? AND user_id=? AND NOT EXISTS(SELECT 1 FROM chat_message_attachments WHERE attachment_id=?)`, id, uid, id)
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

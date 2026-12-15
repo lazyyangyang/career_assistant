@@ -77,6 +77,7 @@ func appRoutes(db *sql.DB, c authConfig, runs runConfig, files *attachments) htt
 	a.transferRoutes(mux, files)
 	management := http.NewServeMux()
 	a.fileRoutes(management, files)
+	management.Handle("GET /api/attachments/capabilities", a.capabilities(files))
 	mux.Handle("/api/attachments/", management)
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)

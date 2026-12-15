@@ -13,6 +13,7 @@ import (
 )
 
 type runRequest struct {
+	fileSelection
 	Client        string         `json:"client_request_id"`
 	Session       string         `json:"session_id"`
 	Agent         string         `json:"agent_type"`
@@ -58,7 +59,7 @@ func parseRun(r io.Reader) (runRequest, error) {
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
 	d.UseNumber()
-	bad := runError{422, "任务参数无效或包含尚未支持的附件、资料面试字段"}
+	bad := runError{422, "任务参数无效或包含尚未支持的资料面试字段"}
 	if d.Decode(&req) != nil || d.Decode(new(any)) != io.EOF {
 		return req, bad
 	}
@@ -68,7 +69,7 @@ func parseRun(r io.Reader) (runRequest, error) {
 	if req.Fallback == "none" {
 		req.Fallback = ""
 	}
-	if req.InterviewMode != "" || req.Fallback != "" || strings.TrimSpace(req.Client) == "" || utf8.RuneCountInString(req.Client) > 128 || strings.TrimSpace(req.Content) == "" || utf8.RuneCountInString(req.Content) > 50000 {
+	if req.InterviewMode != "" || req.Fallback != "" || strings.TrimSpace(req.Client) == "" || utf8.RuneCountInString(req.Client) > 128 || (!req.selected() && strings.TrimSpace(req.Content) == "") || utf8.RuneCountInString(req.Content) > 50000 {
 		return req, bad
 	}
 	if req.Agent != "jd" && req.Agent != "resume" && req.Agent != "interview" {
@@ -80,6 +81,10 @@ func parseRun(r io.Reader) (runRequest, error) {
 	if req.Mode != "new" && req.Session == "" || req.Mode == "update" && req.Agent != "jd" || req.End && req.Agent != "interview" {
 		return req, bad
 	}
+	if !req.valid(req.Session) || req.selected() && req.ending() {
+		return req, bad
+	}
+	req.ContextMode = ""
 	if len(req.JD) == 0 {
 		req.JD = nil
 	}
@@ -142,10 +147,13 @@ func (a authAPI) runRoutes(m *http.ServeMux, c runConfig) {
 				return
 			}
 		}
+		var fileErr uploadProblem
 		var problem runError
 		switch {
 		case err == nil:
 			_ = json.NewEncoder(w).Encode(v)
+		case errors.As(err, &fileErr):
+			uploadFailure(w, fileErr)
 		case errors.As(err, &problem):
 			failure(w, problem.code, problem.msg)
 		case errors.Is(err, sql.ErrNoRows):
@@ -205,7 +213,7 @@ func submitRun(ctx context.Context, db *sql.DB, c runConfig, uid string, r runRe
 	if total >= c.capacity {
 		return v, runError{429, "任务队列已满"}
 	}
-	in := chatInput{SessionID: r.Session, Agent: r.Agent, Content: r.Content, ResumeID: r.Resume}
+	in := chatInput{WithFiles: r.selected(), SessionID: r.Session, Agent: r.Agent, Content: r.Content, ResumeID: r.Resume}
 	if r.Session != "" {
 		s, e := lockChat(ctx, tx, uid, r.Session)
 		if e != nil {
@@ -254,7 +262,8 @@ func snapshotRun(ctx context.Context, tx *sql.Tx, uid string, r runRequest, t ch
 	}
 	var raw string
 	var version int
-	err = tx.QueryRowContext(ctx, `SELECT input_json->>'$.raw_jd',input_json->>'$.jd_version' FROM chat_runs WHERE session_id=? AND user_id=? ORDER BY created_at DESC,id DESC LIMIT 1`, t.SessionID, uid).Scan(&raw, &version)
+	var previous []byte
+	err = tx.QueryRowContext(ctx, `SELECT input_json->>'$.raw_jd',input_json->>'$.jd_version',JSON_EXTRACT(input_json,'$.attachment_extraction') FROM chat_runs WHERE session_id=? AND user_id=? ORDER BY created_at DESC,id DESC LIMIT 1`, t.SessionID, uid).Scan(&raw, &version, &previous)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
@@ -285,7 +294,33 @@ func snapshotRun(ctx context.Context, tx *sql.Tx, uid string, r runRequest, t ch
 	if err = rows.Err(); err != nil {
 		return "", err
 	}
-	end := r.Agent == "interview" && (r.End || strings.Contains(r.Content, "结束面试") || strings.Contains(r.Content, "面试结束") || strings.TrimSpace(r.Content) == "结束")
-	data, err := json.Marshal(map[string]any{"request": r, "raw_jd": raw, "jd_version": version, "history": history, "agent_type": r.Agent, "resume_context": resume, "jd_context": jd, "end_interview": end})
-	return string(data), err
+	data := map[string]any{"request": r, "jd_version": version, "history": history, "agent_type": r.Agent, "resume_context": resume, "jd_context": jd, "end_interview": r.ending()}
+	if r.selected() {
+		if err = bindFiles(ctx, tx, uid, r, t, history, resume, jd, &raw, data); err != nil {
+			return "", err
+		}
+	}
+	if r.Agent == "jd" && (r.selected() && r.Mode != "followup" || len(previous) > 0 && r.Mode != "new") {
+		b, total, ok := verifiedBudget()
+		if !ok {
+			return "", unverifiedModel
+		}
+		if len(previous) > 0 && r.Mode != "new" {
+			var prior modelBudget
+			if json.Unmarshal(previous, &prior) != nil || prior.Model != b.Model || prior.Endpoint != b.Endpoint {
+				return "", unverifiedModel
+			}
+		}
+		b.Input = len(raw) + len(jdInstruction) + 48
+		if b.Input > total-b.Output {
+			return "", budgetExceeded
+		}
+		data["attachment_extraction"] = b
+	}
+	data["raw_jd"] = raw
+	body, err := json.Marshal(data)
+	return string(body), err
+}
+func (r runRequest) ending() bool {
+	return r.Agent == "interview" && (r.End || strings.Contains(r.Content, "结束面试") || strings.Contains(r.Content, "面试结束") || strings.TrimSpace(r.Content) == "结束")
 }
