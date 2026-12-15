@@ -18,7 +18,7 @@ import (
 )
 
 type runConfig struct {
-	jd                                             *jdProvider
+	providers                                      chatProviders
 	queueTimeout                                   int
 	events                                         *runEvents
 	eventLimit, eventTTL                           int
@@ -65,9 +65,9 @@ type runOutput struct {
 }
 
 func claimRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int) (claimedRun, error) {
-	return claimEligibleRun(ctx, db, worker, lease, queueTimeout, false)
+	return claimEligibleRun(ctx, db, worker, lease, queueTimeout, nil)
 }
-func claimEligibleRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int, jdOnly bool) (claimedRun, error) {
+func claimEligibleRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int, only chatProviders) (claimedRun, error) {
 	j := claimedRun{worker: worker}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -75,7 +75,7 @@ func claimEligibleRun(ctx context.Context, db *sql.DB, worker string, lease, que
 	}
 	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `SELECT id,user_id,session_id,assistant_message_id,attempt,input_json FROM chat_runs
- WHERE status='queued' AND cancel_requested=0 AND (?=0 OR input_json->>'$.agent_type'='jd') AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, jdOnly, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
+ WHERE status='queued' AND cancel_requested=0 AND (? OR (? AND input_json->>'$.agent_type'='jd') OR (? AND input_json->>'$.agent_type'='resume')) AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, only == nil, only["jd"] != nil, only["resume"] != nil, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
 	if err != nil {
 		return j, err
 	}
@@ -207,11 +207,12 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 		out runOutput
 		err error
 	}
-	var input jdSnapshot
-	if c.jd != nil && json.Unmarshal([]byte(j.input), &input) != nil {
+	var input chatSnapshot
+	if len(c.providers) > 0 && json.Unmarshal([]byte(j.input), &input) != nil {
 		return completeRun(ctx, db, j, runOutput{}, "invalid_snapshot")
 	}
-	native := c.jd != nil && input.Agent == "jd"
+	provider := c.providers[input.Agent]
+	native := provider != nil
 	extracting := false
 	done := make(chan result, 1)
 	var mu sync.Mutex
@@ -239,11 +240,11 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 		var e error
 		switch {
 		case native:
-			out, e = c.jd.analyze(ctx, input, emit)
+			out, e = provider.analyze(ctx, input, emit)
 		case exec != nil:
 			out, e = exec(ctx, j.input, emit)
 		default:
-			e = errJDResponse
+			e = errProviderResponse
 		}
 		done <- result{out, e}
 	}()
@@ -275,7 +276,7 @@ loop:
 				if native {
 					code = "analysis_failed"
 				}
-			} else if native && !extracting && input.Request.Mode != "followup" {
+			} else if native && input.Agent == "jd" && !extracting && input.Request.Mode != "followup" {
 				out = r.out
 				if err := startJDExtraction(ctx, db, c, j, out.Text); err != nil {
 					if ctx.Err() != nil {
@@ -293,7 +294,7 @@ loop:
 						done <- result{err: unverifiedModel}
 						return
 					}
-					structured, e := c.jd.extract(ctx, input)
+					structured, e := provider.extract(ctx, input)
 					done <- result{runOutput{text, &structured}, e}
 				}(out.Text)
 				continue
@@ -325,6 +326,12 @@ loop:
 }
 
 func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
+	// Without a local fallback, claim only the explicitly enabled agent types.
+	var only chatProviders
+	if exec == nil {
+		only = c.providers
+	}
+
 	var wg sync.WaitGroup
 	wg.Go(func() { watchRuns(ctx, db, c) })
 	for range c.concurrency {
@@ -332,7 +339,7 @@ func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
 			worker := newID()
 			for ctx.Err() == nil {
 				poll, cancel := context.WithTimeout(ctx, 5*time.Second)
-				j, err := claimEligibleRun(poll, db, worker, c.lease, c.queueTimeout, exec == nil)
+				j, err := claimEligibleRun(poll, db, worker, c.lease, c.queueTimeout, only)
 				cancel()
 				if err == nil {
 					if executeRun(db, c, j, exec) != nil {

@@ -191,5 +191,6 @@ func TestRunMySQL(t *testing.T) {
 	}
 	must(deleteChat(ctx, db, uid, queued.Session))
 	t.Run("JD", func(t *testing.T) { testJDWorker(t, db, uid, c) })
+	t.Run("resume", func(t *testing.T) { owner, _ := user("resume-worker"); testResumeWorker(t, db, owner, c) })
 	t.Run("recovery", func(t *testing.T) { testRecovery(t, db, uid, c) })
 }

@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-2，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -142,7 +142,7 @@ SOURCE migrations/005_chat_runs.sql
 
 API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。API 另需 JWT_SECRET。默认本机执行模式下，Worker 另需 RUN_EXECUTOR_URL，指向可信的本机 HTTP 服务，地址必须使用 127.0.0.1 或 [::1] 和明确端口，不跟随重定向。启动该服务后，在两个终端从 backend 分别运行 go run . 和 go run . --worker。
 
-执行服务接收 POST JSON，包含 request、history、agent_type、raw_jd、jd_version、resume_context、jd_context 和 end_interview。快照可能包含简历和完整聊天内容，只用合成数据联调。成功响应为 HTTP 200 JSON，result_text 为非空正文，structured_json 可为 null 或序列化后的 JSON 字符串。JD 可按 M07-1 切换至 Go 内置模型调用。执行服务故障返回 failed，错误码 executor_error。
+执行服务接收 POST JSON，包含 request、history、agent_type、raw_jd、jd_version、resume_context、jd_context 和 end_interview。快照可能包含简历和完整聊天内容，只用合成数据联调。成功响应为 HTTP 200 JSON，result_text 为非空正文，structured_json 可为 null 或序列化后的 JSON 字符串。JD 和简历可按 M07-1、M07-2 切换至 Go 内置模型调用。执行服务故障返回 failed，错误码 executor_error。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -336,7 +336,7 @@ POST /api/chat/runs 支持 JD、简历和普通模拟面试。沿用原请求字
 | OPENAI_BASE_URL | 兼容服务的 HTTPS 基地址，包含服务要求的版本路径。程序追加 /chat/completions。仅本机回环允许 HTTP，不跟随重定向 |
 | OPENAI_MODEL | 提供方的模型标识 |
 | OPENAI_API_KEY | 仅通过运行环境提供，禁止提交到仓库 |
-| RUN_EXECUTOR_URL | 可选。配置时，其他任务继续交给本机执行服务。未配置时，该 Worker 只领取 JD，其他任务需要另有执行能力 |
+| RUN_EXECUTOR_URL | 可选。配置时，其他任务继续交给本机执行服务。未配置时，该 Worker 只领取已启用内置执行器的任务 |
 
 同一队列中的所有通用 Worker 都能领取 JD，请统一配置后再启用。仅启动 JD Worker 时不要提交其他类型的任务，否则可能排队超时。继续使用 CHAT_RUNS_ENABLED 和 M05 的 MySQL、Redis 与超时设置。附件需额外满足 M06-5 的模型和预算配置。启用后会向所选提供方发送岗位信息、对话上下文和选定的附件全文。
 
@@ -345,6 +345,35 @@ POST /api/chat/runs 支持 JD、简历和普通模拟面试。沿用原请求字
 - 提取失败保留分析正文，任务返回 failed、structured 和 structured_failed。取消和租约检查沿用 M05，两个阶段共用 RUN_TIMEOUT。不会自动重试提供方调用。
 
 go test ./... 覆盖字段校验和断流。设置 M052_EMPTY_TEST_DSN 指向独立空库后，TestRunMySQL/JD 通过本机 HTTP 替身验证新建、追问、更新失败和专用 Worker 领取范围。尚未验证真实提供方的输出质量和浏览器交互。
+
+## M07-2 简历诊断与优化
+
+沿用 M04 简历版本、M05 聊天任务和 M06 附件表，无新增数据库迁移。原前端仍连接 Python。
+
+在聊天 Worker 进程设置 RESUME_EXECUTOR=openai，按 M07-1 配置 OPENAI_BASE_URL、OPENAI_MODEL 和 OPENAI_API_KEY，运行 go run . --worker。默认使用 local。JD_EXECUTOR 与 RESUME_EXECUTOR 独立选择，两个内置执行器共用同一组模型配置。
+
+- 仅启用 RESUME_EXECUTOR=openai 且不设置 RUN_EXECUTOR_URL 时，该 Worker 只领取简历任务。两个内置执行器都启用时可同时处理 JD 和简历。
+- 设置 RUN_EXECUTOR_URL 后，未启用内置执行器的任务仍由本机服务处理。通用 Worker 可领取所有类型，同一队列需统一路由配置。启用模型调用前确认允许向所选服务发送简历、岗位、历史和本轮附件。
+
+向 POST /api/chat/runs 提交 agent_type=resume。新建会话示例使用合成数据，实际请求请生成唯一 client_request_id，resume_id 使用本人已有版本的 ID。
+
+```json
+{
+  "client_request_id": "resume-demo-1",
+  "agent_type": "resume",
+  "mode": "new",
+  "resume_id": "0123456789abcdef0123456789abcdef",
+  "jd_context": {"skills": ["Go", "MySQL"], "summary": "后端开发"},
+  "content": "请指出项目经历中缺少哪些证据，并给出改写建议。"
+}
+```
+
+- resume_id 和 jd_context 可选。普通请求按简历顾问提示词、简历前 8000 个 Unicode 字符、会话 JD、历史消息、当前问题排序。带附件时复用 M06-5 已校验的消息和输出预算。任务快照仍包含原始简历，截取范围仅适用于模型消息中的简历上下文。
+- 追问使用新请求 ID、原 session_id 和 mode=followup。切换当前简历不会改变旧会话绑定，若要使用另一版本请新建会话。
+- 每轮只发起一次流式生成，回复以 Markdown 文本保存，structured_json 为空。缺少流结束标记时任务失败，保留已收到的文字。
+- 诊断不会自动写入简历。用户选择保存时，沿用 POST /api/resumes 提交标题、最近一次助手回复全文和 is_active=true，创建新的当前版本并保留原件。
+
+在独立空库配置 M052_EMPTY_TEST_DSN 后运行 go test -count=1 -v ./...。TestRunMySQL/resume 覆盖专用 Worker 领取范围、简历绑定、追问、保存版本及断流。合成数据已通过本机 HTTP 模型替身联调，未验证真实模型建议质量或浏览器交互。
 
 ## 分阶段迁移
 

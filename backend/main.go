@@ -105,12 +105,18 @@ func main() {
 		if !runs.enabled {
 			log.Fatal("CHAT_RUNS_ENABLED must be true")
 		}
-		runs.jd, err = loadJDProvider()
-		if err != nil {
-			log.Fatal(err)
+		runs.providers = make(chatProviders)
+		for agent, variable := range map[string]string{"jd": "JD_EXECUTOR", "resume": "RESUME_EXECUTOR"} {
+			provider, e := loadChatProvider(variable)
+			if e != nil {
+				log.Fatal(e)
+			}
+			if provider != nil {
+				runs.providers[agent] = provider
+			}
 		}
 		var execute runExecutor
-		if runs.jd == nil || os.Getenv("RUN_EXECUTOR_URL") != "" {
+		if len(runs.providers) == 0 || os.Getenv("RUN_EXECUTOR_URL") != "" {
 			execute, err = localExecutor(os.Getenv("RUN_EXECUTOR_URL"))
 		}
 		if err != nil {

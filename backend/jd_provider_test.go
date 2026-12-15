@@ -29,14 +29,14 @@ func TestJDValidation(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", "http://example.invalid/v1")
 	t.Setenv("OPENAI_MODEL", "test")
 	t.Setenv("OPENAI_API_KEY", newID())
-	if _, err = loadJDProvider(); err == nil {
+	if _, err = loadChatProvider("JD_EXECUTOR"); err == nil {
 		t.Fatal("plaintext remote endpoint")
 	}
 }
 
 func TestJDStreamInterrupted(t *testing.T) {
 	var text string
-	_, err := readJDStream(strings.NewReader(`data: {"choices":[{"delta":{"content":"片段"}}]}`), func(s string) { text += s })
+	_, err := readChatStream(strings.NewReader(`data: {"choices":[{"delta":{"content":"片段"}}]}`), func(s string) { text += s })
 	if err == nil || text != "片段" {
 		t.Fatal(text, err)
 	}
@@ -78,14 +78,14 @@ func testJDWorker(t *testing.T, db *sql.DB, uid string, c runConfig) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": historyItem{"assistant", answer}}}})
 	}))
 	defer srv.Close()
-	c.jd = &jdProvider{endpoint: srv.URL, client: srv.Client()}
+	c.providers = chatProviders{"jd": {endpoint: srv.URL, client: srv.Client()}}
 	var sid string
 	send := func(mode, content string) runView {
 		t.Helper()
 		v, e := submitRun(ctx, db, c, uid, runRequest{Agent: "jd", Mode: mode, Session: sid, Content: content, Client: newID()})
 		must(e)
 		sid = v.Session
-		j, e := claimEligibleRun(ctx, db, newID(), 60, 300, true)
+		j, e := claimEligibleRun(ctx, db, newID(), 60, 300, c.providers)
 		must(e)
 		must(executeRun(db, c, j, nil))
 		v, e = readRun(ctx, db, uid, "id=?", v.ID)
@@ -112,7 +112,7 @@ func testJDWorker(t *testing.T, db *sql.DB, uid string, c runConfig) {
 	must(deleteChat(ctx, db, uid, sid))
 	other, e := submitRun(ctx, db, c, uid, runRequest{Agent: "resume", Mode: "new", Content: "cv", Client: newID()})
 	must(e)
-	if _, e = claimEligibleRun(ctx, db, newID(), 60, 300, true); !errors.Is(e, sql.ErrNoRows) {
+	if _, e = claimEligibleRun(ctx, db, newID(), 60, 300, c.providers); !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal("claimed non-JD", e)
 	}
 	_, e = stopRun(ctx, db, c, uid, other.ID, true)
