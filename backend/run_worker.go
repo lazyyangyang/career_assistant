@@ -18,6 +18,7 @@ import (
 )
 
 type runConfig struct {
+	jd                                             *jdProvider
 	queueTimeout                                   int
 	events                                         *runEvents
 	eventLimit, eventTTL                           int
@@ -64,6 +65,9 @@ type runOutput struct {
 }
 
 func claimRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int) (claimedRun, error) {
+	return claimEligibleRun(ctx, db, worker, lease, queueTimeout, false)
+}
+func claimEligibleRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeout int, jdOnly bool) (claimedRun, error) {
 	j := claimedRun{worker: worker}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -71,7 +75,7 @@ func claimRun(ctx context.Context, db *sql.DB, worker string, lease, queueTimeou
 	}
 	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `SELECT id,user_id,session_id,assistant_message_id,attempt,input_json FROM chat_runs
- WHERE status='queued' AND cancel_requested=0 AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
+ WHERE status='queued' AND cancel_requested=0 AND (?=0 OR input_json->>'$.agent_type'='jd') AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, jdOnly, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
 	if err != nil {
 		return j, err
 	}
@@ -132,7 +136,7 @@ func completeRun(ctx context.Context, db *sql.DB, j claimedRun, out runOutput, c
 	if cancelled {
 		status = "cancelled"
 	}
-	if err = oneWrite(tx.ExecContext(ctx, `UPDATE chat_runs SET status=?,phase='saving',result_text=?,structured_json=?,error_code=NULLIF(?,''),lease_until=NULL`+ownsRun, status, out.Text, out.Structured, code, j.id, j.worker, j.attempt)); err != nil {
+	if err = oneWrite(tx.ExecContext(ctx, `UPDATE chat_runs SET status=?,phase=IF(?='succeeded','saving',phase),result_text=?,structured_json=?,error_code=NULLIF(?,''),lease_until=NULL`+ownsRun, status, status, out.Text, out.Structured, code, j.id, j.worker, j.attempt)); err != nil {
 		return err
 	}
 	if status == "succeeded" && out.Structured != nil {
@@ -203,6 +207,12 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 		out runOutput
 		err error
 	}
+	var input jdSnapshot
+	if c.jd != nil && json.Unmarshal([]byte(j.input), &input) != nil {
+		return completeRun(ctx, db, j, runOutput{}, "invalid_snapshot")
+	}
+	native := c.jd != nil && input.Agent == "jd"
+	extracting := false
 	done := make(chan result, 1)
 	var mu sync.Mutex
 	var partial strings.Builder
@@ -216,7 +226,7 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 		if ctx.Err() != nil {
 			return
 		}
-		out, e := exec(ctx, j.input, func(token string) {
+		emit := func(token string) {
 			if ctx.Err() != nil {
 				return
 			}
@@ -224,7 +234,17 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 			partial.WriteString(token)
 			mu.Unlock()
 			publish(token)
-		})
+		}
+		var out runOutput
+		var e error
+		switch {
+		case native:
+			out, e = c.jd.analyze(ctx, input, emit)
+		case exec != nil:
+			out, e = exec(ctx, j.input, emit)
+		default:
+			e = errJDResponse
+		}
 		done <- result{out, e}
 	}()
 	var out runOutput
@@ -252,6 +272,31 @@ loop:
 				code = "run_timeout"
 			} else if r.err != nil {
 				code = "executor_error"
+				if native {
+					code = "analysis_failed"
+				}
+			} else if native && !extracting && input.Request.Mode != "followup" {
+				out = r.out
+				if err := startJDExtraction(ctx, db, c, j, out.Text); err != nil {
+					if ctx.Err() != nil {
+						code = "run_timeout"
+						break loop
+					}
+					if errors.Is(err, errJDStopped) {
+						break loop
+					}
+					return err
+				}
+				extracting = true
+				go func(text string) {
+					if !canExecuteFiles(j.input) {
+						done <- result{err: unverifiedModel}
+						return
+					}
+					structured, e := c.jd.extract(ctx, input)
+					done <- result{runOutput{text, &structured}, e}
+				}(out.Text)
+				continue
 			} else {
 				out = r.out
 			}
@@ -260,6 +305,9 @@ loop:
 	}
 	cancel()
 	if code != "" {
+		if extracting {
+			code = "structured_failed"
+		}
 		out.Text = snapshot()
 	}
 	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -284,7 +332,7 @@ func runWorker(ctx context.Context, db *sql.DB, c runConfig, exec runExecutor) {
 			worker := newID()
 			for ctx.Err() == nil {
 				poll, cancel := context.WithTimeout(ctx, 5*time.Second)
-				j, err := claimRun(poll, db, worker, c.lease, c.queueTimeout)
+				j, err := claimEligibleRun(poll, db, worker, c.lease, c.queueTimeout, exec == nil)
 				cancel()
 				if err == nil {
 					if executeRun(db, c, j, exec) != nil {
@@ -333,4 +381,36 @@ func canExecuteFiles(input string) bool {
 	}
 	e := v.Extraction
 	return e == nil || valid(e.Model, e.Endpoint, e.Input, e.Output)
+}
+
+var errJDStopped = errors.New("JD extraction stopped")
+
+// Persist analysis before submitting the second model call. Cancellation and
+// lease loss must prevent starting an extraction for a superseded attempt.
+func startJDExtraction(ctx context.Context, db *sql.DB, c runConfig, j claimedRun, text string) error {
+	save, stop := context.WithTimeout(ctx, 4*time.Second)
+	defer stop()
+	cancelled, err := checkpoint(save, db, j, c.lease, text)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return errJDStopped
+	}
+	res, err := db.ExecContext(save, "UPDATE chat_runs SET phase='structured'"+ownsRun+" AND cancel_requested=0", j.id, j.worker, j.attempt)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errJDStopped
+	}
+	if c.events != nil {
+		v := runView{ID: j.id, Session: j.sid, Assistant: j.reply, Status: "running", Phase: "structured", Result: text, Attempt: j.attempt}
+		_ = c.events.publish(ctx, v, "status", map[string]string{"phase": v.Phase})
+	}
+	return nil
 }

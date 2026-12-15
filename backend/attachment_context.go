@@ -210,14 +210,7 @@ func bindFiles(ctx context.Context, tx *sql.Tx, uid string, r runRequest, t chat
 	if len(f.IDs) > limits.Files {
 		return invalidUpload
 	}
-	msgs := []historyItem{{"system", fileInstruction}, {"system", agentPrompts[r.Agent]}}
-	if resume != nil && *resume != "" {
-		text := []rune(*resume)
-		msgs = append(msgs, historyItem{"system", "补充上下文（用户当前选中的简历内容）：\n" + string(text[:min(8000, len(text))])})
-	}
-	if jd != nil {
-		msgs = append(msgs, historyItem{"system", "补充上下文（用户此前保存的 JD 结构化结果）：\n" + *jd})
-	}
+	msgs := append([]historyItem{{"system", fileInstruction}}, agentContext(r.Agent, resume, jd)...)
 	msgs = append(msgs, history...)
 	b.Input = 32 + len(r.Content)
 	for _, m := range msgs {
@@ -265,4 +258,16 @@ func bindFiles(ctx context.Context, tx *sql.Tx, uid string, r runRequest, t chat
 	data["verified_model"] = b.Model
 	data["verified_endpoint"] = b.Endpoint
 	return nil
+}
+
+func agentContext(agent string, resume, jd *string) []historyItem {
+	msgs := []historyItem{{"system", agentPrompts[agent]}}
+	if resume != nil && *resume != "" {
+		text := []rune(*resume)
+		msgs = append(msgs, historyItem{"system", "补充上下文（用户当前选中的简历内容）：\n" + string(text[:min(8000, len(text))])})
+	}
+	if jd != nil {
+		msgs = append(msgs, historyItem{"system", "补充上下文（用户此前保存的 JD 结构化结果）：\n" + *jd})
+	}
+	return msgs
 }

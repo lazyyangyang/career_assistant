@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-5，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -140,9 +140,9 @@ SELECT DATABASE();
 SOURCE migrations/005_chat_runs.sql
 ```
 
-API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。API 另需 JWT_SECRET。Worker 另需 RUN_EXECUTOR_URL，指向可信的本机 HTTP 服务，地址必须使用 127.0.0.1 或 [::1] 和明确端口，不跟随重定向。启动该服务后，在两个终端从 backend 分别运行 go run . 和 go run . --worker。
+API 和 Worker 使用同一 MYSQL_DSN 并显式设置 CHAT_RUNS_ENABLED=true。API 另需 JWT_SECRET。默认本机执行模式下，Worker 另需 RUN_EXECUTOR_URL，指向可信的本机 HTTP 服务，地址必须使用 127.0.0.1 或 [::1] 和明确端口，不跟随重定向。启动该服务后，在两个终端从 backend 分别运行 go run . 和 go run . --worker。
 
-执行服务接收 POST JSON，包含 request、history、agent_type、raw_jd、jd_version、resume_context、jd_context 和 end_interview。快照可能包含简历和完整聊天内容，只用合成数据联调。成功响应为 HTTP 200 JSON，result_text 为非空正文，structured_json 可为 null 或序列化后的 JSON 字符串。当前仓库未提供真实 AI 执行服务。执行服务故障返回 failed，错误码 executor_error。
+执行服务接收 POST JSON，包含 request、history、agent_type、raw_jd、jd_version、resume_context、jd_context 和 end_interview。快照可能包含简历和完整聊天内容，只用合成数据联调。成功响应为 HTTP 200 JSON，result_text 为非空正文，structured_json 可为 null 或序列化后的 JSON 字符串。JD 可按 M07-1 切换至 Go 内置模型调用。执行服务故障返回 failed，错误码 executor_error。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -325,6 +325,26 @@ POST /api/chat/runs 支持 JD、简历和普通模拟面试。沿用原请求字
 执行器收到的 input_json 快照包含 attachment_messages（按顺序排列的 role/content 数组，用户问题在最后）、attachment_usage、verified_model 和 verified_endpoint。执行器须按此消息顺序调用对应模型，并遵守 reserved_output_tokens 上限。估算使用 UTF-8 字节数加消息开销。JD 新建和更新会把附件数据计入 raw_jd，累计上限 50000 字符，单独保存 attachment_extraction 预算。快照含敏感全文，避免记录请求体。
 
 使用 M061_EMPTY_TEST_DSN 指向独立空库运行 TestAttachmentMySQL/chat。Windows 本地使用合成资料和 HTTP 执行器替身验证 Go 聊天任务、SSE 和引用释放。真实模型、浏览器和 Python 旧版同步流入口未覆盖。全文模式不提供向量检索。
+
+## M07-1 JD 分析与结构化提取
+
+复用 M05 的 /api/chat/runs、MySQL 任务表、Redis 事件和取消接口，无新增迁移。仅迁移 agent_type=jd。Worker 默认 JD_EXECUTOR=local，继续使用 RUN_EXECUTOR_URL。需要启用 Go 直接调用时，在聊天 Worker 进程设置以下环境变量，再运行 go run . --worker。
+
+| 变量 | 用途 |
+| --- | --- |
+| JD_EXECUTOR | openai 启用内置 JD 执行器 |
+| OPENAI_BASE_URL | 兼容服务的 HTTPS 基地址，包含服务要求的版本路径。程序追加 /chat/completions。仅本机回环允许 HTTP，不跟随重定向 |
+| OPENAI_MODEL | 提供方的模型标识 |
+| OPENAI_API_KEY | 仅通过运行环境提供，禁止提交到仓库 |
+| RUN_EXECUTOR_URL | 可选。配置时，其他任务继续交给本机执行服务。未配置时，该 Worker 只领取 JD，其他任务需要另有执行能力 |
+
+同一队列中的所有通用 Worker 都能领取 JD，请统一配置后再启用。仅启动 JD Worker 时不要提交其他类型的任务，否则可能排队超时。继续使用 CHAT_RUNS_ENABLED 和 M05 的 MySQL、Redis 与超时设置。附件需额外满足 M06-5 的模型和预算配置。启用后会向所选提供方发送岗位信息、对话上下文和选定的附件全文。
+
+- new 和 update 先流式生成分析，收到 [DONE] 后保存分析正文并进入 structured 阶段，再用累计岗位原文独立提取 JSON。update 将补充信息追加到原文。followup 仅生成答复，保留原结构化结果。
+- skills、responsibilities、hard_requirements 必须为字符串数组，summary 必须为字符串。移除额外字段，拒绝没有有效内容的结果。只有成功提交的结果会更新 chat_sessions.jd_content。
+- 提取失败保留分析正文，任务返回 failed、structured 和 structured_failed。取消和租约检查沿用 M05，两个阶段共用 RUN_TIMEOUT。不会自动重试提供方调用。
+
+go test ./... 覆盖字段校验和断流。设置 M052_EMPTY_TEST_DSN 指向独立空库后，TestRunMySQL/JD 通过本机 HTTP 替身验证新建、追问、更新失败和专用 Worker 领取范围。尚未验证真实提供方的输出质量和浏览器交互。
 
 ## 分阶段迁移
 

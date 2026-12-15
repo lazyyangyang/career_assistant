@@ -105,7 +105,14 @@ func main() {
 		if !runs.enabled {
 			log.Fatal("CHAT_RUNS_ENABLED must be true")
 		}
-		execute, err := localExecutor(os.Getenv("RUN_EXECUTOR_URL"))
+		runs.jd, err = loadJDProvider()
+		if err != nil {
+			log.Fatal(err)
+		}
+		var execute runExecutor
+		if runs.jd == nil || os.Getenv("RUN_EXECUTOR_URL") != "" {
+			execute, err = localExecutor(os.Getenv("RUN_EXECUTOR_URL"))
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
