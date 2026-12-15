@@ -79,6 +79,7 @@ func appRoutes(db *sql.DB, c authConfig, runs runConfig, files *attachments) htt
 	a.fileRoutes(management, files)
 	management.Handle("GET /api/attachments/capabilities", a.capabilities(files))
 	mux.Handle("/api/attachments/", management)
+	mux.Handle("POST /api/stt/transcribe", a.speechHandler())
 	a.resumeRoutes(mux)
 	a.chatRoutes(mux)
 	a.runRoutes(mux, runs)

@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-3，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-4，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -391,6 +391,27 @@ go test ./... 覆盖字段校验和断流。设置 M052_EMPTY_TEST_DSN 指向独
 内置评价要求总体和分项评分为 0 至 10 的整数，总结、分项名称和理由、改进标题和详情非空，至少一项评分和一条建议。优先级为 high、medium 或 low。模型返回无效结果时任务失败，错误码为 feedback_failed，不生成兜底零分。失败或取消后会话仍为 active，可用新请求 ID 重试。完成后拒绝追加新一轮。
 
 M052_EMPTY_TEST_DSN 指向独立空库时，go test -count=1 -v ./... 中的 TestRunMySQL/interview 覆盖多轮对话、失败重试、报告读取和完成状态。Windows 临时环境使用合成数据和本机模型替身，未验证真实模型评分质量与浏览器页面。
+
+## M07-4 语音识别 STT
+
+API 进程提供 POST /api/stt/transcribe，使用现有 Bearer 登录会话。无需聊天 Worker、Redis 或新表。传入 multipart/form-data 表单，file 为录音文件，language 为可选语言，默认 zh。成功时返回 {"text":"转写内容"}。前端仍连接 Python。
+
+在 API 进程启动前显式配置转写地址和密钥，修改后重启 API。请确认录音可以发送至指定服务。Go 不自动选择外部提供方。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| OPENAI_API_KEY | 服务商凭证，通过运行环境注入，勿提交到仓库 |
+| STT_TRANSCRIBE_URL | 完整转写地址，优先于下方两项。远程使用 HTTPS，仅回环测试允许 HTTP，不跟随重定向 |
+| OPENAI_BASE_URL | 未指定完整地址时必填，包含版本路径 |
+| STT_TRANSCRIBE_PATH | 默认 /audio/transcriptions |
+| STT_MODEL | 默认 whisper-1 |
+| STT_TIMEOUT_SECONDS | 服务商请求超时，默认 120 秒，允许 0.001 至 3600 秒 |
+| FFMPEG_BIN | FFmpeg 可执行文件或所在目录，不填则从 PATH 查找 |
+
+- 按 RIFF/WAVE 文件头判断 WAV 并透传。其他录音经 FFmpeg 管道转成 16 kHz、单声道、16 位 PCM WAV，音量系数 1.5。转码最长 30 秒。API 不将录音或转写结果写入业务库或临时文件。
+- 每个 API 进程最多同时处理四个请求。上传和转码结果各限制 25 MiB，上传至少 1024 字节，转码后的 WAV 至少 5000 字节。超限返回 413，并发繁忙返回 429。未配置返回 503，无法启动 FFmpeg 返回 500。
+- 兼容 text、transcript、transcription、transcript_text、result 字符串字段。上游错误或空结果返回 502，超时返回 504，不回传上游响应原文。
+- 在 backend 设置 STT_TEST_FFMPEG 为支持 libopus 的 FFmpeg 可执行文件路径，运行 go test -count=1 -v -run TestSpeech ./...。未设置时跳过实际转码测试。Windows 已用合成音频、真实 FFmpeg 和本机转写替身验证；未验收浏览器麦克风和真实服务商识别效果。
 
 ## 分阶段迁移
 
