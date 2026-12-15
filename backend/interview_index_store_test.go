@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -47,12 +48,12 @@ func checkIndexStorage(t *testing.T, db *sql.DB, uid, other string) {
 			exec(q)
 		}
 	}
-	t.Setenv("INTERVIEW_RETRIEVAL", `{"embedding_model":"test","embedding_dimensions":3,"chunk_characters":128}`)
-	t.Setenv("EMBEDDING_BASE_URL", "https://example.org/v1/")
-	t.Setenv("OPENAI_BASE_URL", "")
+	client := testEmbeddingClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[{"index":1,"embedding":[1,0,3.141592653589793]},{"index":0,"embedding":[0.125,-1,0]}]}`))
+	})
 	profile, err := currentIndexProfile()
 	must(err)
-	if profile.Characters != 128 || profile.Endpoint != "https://example.org/v1" {
+	if profile.Characters != 128 || profile != client.profile {
 		t.Fatal(profile)
 	}
 	aid := newID()
@@ -85,7 +86,14 @@ func checkIndexStorage(t *testing.T, db *sql.DB, uid, other string) {
 	denied(k, errIndexNotReady)
 	claim := indexClaim{k, id, newID(), 1}
 	exec("UPDATE interview_indexes SET status='building',lease_token=?,generation=1,lease_until=UNIX_TIMESTAMP()+120 WHERE id=?", claim.Token, id)
-	batch := []indexedChunk{{chunks[0], []float64{0.125, -1, 0}}, {chunks[1], []float64{1, 0, math.Pi}}}
+	var batch []indexedChunk
+	must(client.embedChunks(ctx, profile, chunks, func() error { return nil }, func(rows []indexedChunk) error {
+		batch = append(batch, rows...)
+		return nil
+	}))
+	if len(batch) != 2 || batch[0].Vector[0] != 0.125 || batch[1].Vector[2] != math.Pi {
+		t.Fatal("embedding alignment")
+	}
 	digest, err := indexManifest(batch)
 	must(err)
 	stale := claim

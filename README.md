@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3b，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3c，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -474,7 +474,18 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `interview_index_chunks` 按索引 ID 和序号保存正文、SHA-256、来源 JSON 和向量。`vector_data` 为小端 IEEE 754 binary64 的 BLOB，每维 8 字节，支持 1 至 4096 维。拒绝全零、非有限数和维数不匹配的向量。摘要以 Go 的序列化格式计算，旧 SQLite 索引不能直接复制。
 - 分批写入只对持有效租约的当前任务开放。发布时重读来源，校验分块和向量清单，原子更新为 ready。内部读取在同一数据库快照内检查归属、解析版本、配置、状态、数量与摘要。未通过校验时不返回部分数据。
 
-本阶段仅实现存储层。测试使用合成向量和临时 MySQL 库。Embedding 调用、任务领取、Worker 和索引 HTTP 接口仍待接入。可为 `M061_EMPTY_TEST_DSN` 指定独立空测试库（含 `parseTime=true`），运行 `go test -count=1 -run '^TestAttachmentMySQL$' -v .` 验证从 001 至 008 的迁移和存储行为。
+本阶段仅实现存储层。测试使用合成向量和临时 MySQL 库。任务领取、Worker 和索引 HTTP 接口仍待接入。可为 `M061_EMPTY_TEST_DSN` 指定独立空测试库（含 `parseTime=true`），运行 `go test -count=1 -run '^TestAttachmentMySQL$' -v .` 验证从 001 至 008 的迁移和存储行为。
+
+
+## M08-3c Embedding 客户端
+
+`interview_embedding.go` 使用 OpenAI 兼容的 `POST /embeddings`，发送模型、维数、文本列表和 `encoding_format=float`。生产地址使用 HTTPS，HTTP 仅限本机回环。客户端不跟随重定向、不自动重试，也不在错误中返回上游正文。
+
+- 单独使用向量服务时，同时设置 `EMBEDDING_BASE_URL` 和 `EMBEDDING_API_KEY`。两项均为空才使用 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。仅填一项会拒绝调用。
+- 在 `INTERVIEW_RETRIEVAL` JSON 中设置 `embedding_model` 和 `embedding_dimensions`（1 至 4096）。`embedding_batch_size` 默认 10（1 至 64），`embedding_input_bytes` 默认每条 16000 字节，`timeout_seconds` 默认每批 30 秒（1 至 300）。模型、端点、维数和分块配置须与索引一致。
+- 每批请求前可续租，响应按 index 还原输入顺序，整批校验通过后才交给存储层。拒绝缺失或重复序号、维数不符、非数字、非有限值及全零向量。任一批失败立即停止，已暂存的批次仍不可检索。
+
+在 backend 运行 `go test -count=1 -run '^TestEmbedding' .` 可用本地 HTTP 替身验证客户端。M08-3b 的临时库测试也使用该替身验证向量入库和回读。本阶段未接入索引 Worker、任务入口和真实向量服务。
 
 
 ## 分阶段迁移

@@ -33,13 +33,17 @@ func currentIndexProfile() (indexProfile, error) {
 	if err != nil {
 		return indexProfile{}, err
 	}
+	return indexProfileFrom(raw)
+}
+
+func indexProfileFrom(raw json.RawMessage) (indexProfile, error) {
 	var cfg struct {
 		chunkLimits
 		Version    string `json:"version"`
 		Model      string `json:"embedding_model"`
 		Dimensions int    `json:"embedding_dimensions"`
 	}
-	if err = json.Unmarshal(raw, &cfg); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return indexProfile{}, err
 	}
 	_, endpoint, err := projectEndpoints()
@@ -90,26 +94,34 @@ type indexedChunk struct {
 	Vector []float64
 }
 
-// BLOB encoding is little-endian IEEE 754 binary64, including signed zero.
-func encodeIndexVector(v []float64, dim int) ([]byte, error) {
+func validateIndexVector(v []float64, dim int) error {
 	if dim < 1 || dim > 4096 || len(v) != dim {
-		return nil, errIndexVector
+		return errIndexVector
 	}
-	data := make([]byte, dim*8)
 	nonzero := false
-	for i, x := range v {
+	for _, x := range v {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return nil, errIndexVector
+			return errIndexVector
 		}
 		nonzero = nonzero || x != 0
-		binary.LittleEndian.PutUint64(data[i*8:], math.Float64bits(x))
 	}
 	if !nonzero {
-		return nil, errIndexVector
+		return errIndexVector
+	}
+	return nil
+}
+
+// BLOB encoding is little-endian IEEE 754 binary64, including signed zero.
+func encodeIndexVector(v []float64, dim int) ([]byte, error) {
+	if err := validateIndexVector(v, dim); err != nil {
+		return nil, err
+	}
+	data := make([]byte, dim*8)
+	for i, x := range v {
+		binary.LittleEndian.PutUint64(data[i*8:], math.Float64bits(x))
 	}
 	return data, nil
 }
-
 func decodeIndexVector(data []byte, dim int) ([]float64, error) {
 	if dim < 1 || dim > 4096 || len(data) != dim*8 {
 		return nil, errIndexVector
@@ -118,7 +130,7 @@ func decodeIndexVector(data []byte, dim int) ([]float64, error) {
 	for i := range v {
 		v[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[i*8:]))
 	}
-	if _, err := encodeIndexVector(v, dim); err != nil {
+	if err := validateIndexVector(v, dim); err != nil {
 		return nil, err
 	}
 	return v, nil
