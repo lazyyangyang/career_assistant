@@ -106,7 +106,7 @@ func main() {
 			log.Fatal("CHAT_RUNS_ENABLED must be true")
 		}
 		runs.providers = make(chatProviders)
-		for agent, variable := range map[string]string{"jd": "JD_EXECUTOR", "resume": "RESUME_EXECUTOR"} {
+		for agent, variable := range map[string]string{"jd": "JD_EXECUTOR", "resume": "RESUME_EXECUTOR", "interview": "INTERVIEW_EXECUTOR"} {
 			provider, e := loadChatProvider(variable)
 			if e != nil {
 				log.Fatal(e)

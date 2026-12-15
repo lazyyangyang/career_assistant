@@ -3,9 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
+
 	"strings"
-	"unicode/utf8"
 )
 
 func (p *chatProvider) extract(ctx context.Context, s chatSnapshot) (string, error) {
@@ -16,21 +15,11 @@ func (p *chatProvider) extract(ctx context.Context, s chatSnapshot) (string, err
 	if strings.TrimSpace(s.Raw) == "" {
 		return "", errProviderResponse
 	}
-	body, err := p.request(ctx, []historyItem{{"system", jdInstruction}, {"user", s.Raw}}, false, limit)
+	raw, err := p.completeText(ctx, []historyItem{{"system", jdInstruction}, {"user", s.Raw}}, limit)
 	if err != nil {
 		return "", err
 	}
-	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, (2<<20)+1))
-	var frame chatFrame
-	if err != nil || len(data) > 2<<20 || !utf8.Valid(data) || json.Unmarshal(data, &frame) != nil || len(frame.Error) > 0 || len(frame.Choices) != 1 {
-		return "", errProviderResponse
-	}
-	ch := frame.Choices[0]
-	if ch.Finish != "" && ch.Finish != "stop" {
-		return "", errProviderResponse
-	}
-	return validateJD(ch.Message.Content)
+	return validateJD(raw)
 }
 
 // Decode into pointers so JSON null cannot silently become an empty string.

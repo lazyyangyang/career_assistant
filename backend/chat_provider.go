@@ -41,14 +41,15 @@ func loadChatProvider(variable string) (*chatProvider, error) {
 }
 
 type chatSnapshot struct {
-	Agent    string        `json:"agent_type"`
-	Request  runRequest    `json:"request"`
-	Raw      string        `json:"raw_jd"`
-	Prior    *string       `json:"jd_context"`
-	Resume   *string       `json:"resume_context"`
-	History  []historyItem `json:"history"`
-	Messages []historyItem `json:"attachment_messages"`
-	Usage    *struct {
+	EndInterview bool          `json:"end_interview"`
+	Agent        string        `json:"agent_type"`
+	Request      runRequest    `json:"request"`
+	Raw          string        `json:"raw_jd"`
+	Prior        *string       `json:"jd_context"`
+	Resume       *string       `json:"resume_context"`
+	History      []historyItem `json:"history"`
+	Messages     []historyItem `json:"attachment_messages"`
+	Usage        *struct {
 		Output int `json:"reserved_output_tokens"`
 	} `json:"attachment_usage"`
 	Extraction *modelBudget `json:"attachment_extraction"`
@@ -153,3 +154,21 @@ func readChatStream(body io.Reader, emit emitText) (runOutput, error) {
 }
 
 type chatProviders map[string]*chatProvider
+
+func (p *chatProvider) completeText(ctx context.Context, msgs []historyItem, limit int) (string, error) {
+	body, err := p.request(ctx, msgs, false, limit)
+	if err != nil {
+		return "", err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, (2<<20)+1))
+	var frame chatFrame
+	if err != nil || len(data) > 2<<20 || !utf8.Valid(data) || json.Unmarshal(data, &frame) != nil || len(frame.Error) > 0 || len(frame.Choices) != 1 {
+		return "", errProviderResponse
+	}
+	ch := frame.Choices[0]
+	if ch.Finish != "" && ch.Finish != "stop" {
+		return "", errProviderResponse
+	}
+	return ch.Message.Content, nil
+}

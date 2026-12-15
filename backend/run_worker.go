@@ -75,7 +75,8 @@ func claimEligibleRun(ctx context.Context, db *sql.DB, worker string, lease, que
 	}
 	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `SELECT id,user_id,session_id,assistant_message_id,attempt,input_json FROM chat_runs
- WHERE status='queued' AND cancel_requested=0 AND (? OR (? AND input_json->>'$.agent_type'='jd') OR (? AND input_json->>'$.agent_type'='resume')) AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, only == nil, only["jd"] != nil, only["resume"] != nil, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
+ WHERE status='queued' AND cancel_requested=0 AND (? OR (? AND input_json->>'$.agent_type'='jd') OR
+ (? AND input_json->>'$.agent_type'='resume') OR (? AND input_json->>'$.agent_type'='interview')) AND created_at>NOW(6)-INTERVAL ? SECOND ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, only == nil, only["jd"] != nil, only["resume"] != nil, only["interview"] != nil, queueTimeout).Scan(&j.id, &j.uid, &j.sid, &j.reply, &j.attempt, &j.input)
 	if err != nil {
 		return j, err
 	}
@@ -123,6 +124,14 @@ func completeRun(ctx context.Context, db *sql.DB, j claimedRun, out runOutput, c
 		return err
 	}
 	if cancelled {
+		if out.Structured != nil {
+			var meta struct {
+				End bool `json:"end_interview"`
+			}
+			if json.Unmarshal([]byte(j.input), &meta) == nil && meta.End {
+				out.Text = ""
+			}
+		}
 		out.Structured = nil
 		code = ""
 	}
@@ -213,6 +222,7 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 	}
 	provider := c.providers[input.Agent]
 	native := provider != nil
+	evaluating := native && input.Agent == "interview" && input.EndInterview
 	extracting := false
 	done := make(chan result, 1)
 	var mu sync.Mutex
@@ -221,6 +231,15 @@ func executeRun(db *sql.DB, c runConfig, j claimedRun, exec runExecutor) error {
 	go func() {
 		if !canExecuteFiles(j.input) {
 			done <- result{err: unverifiedModel}
+			return
+		}
+		if evaluating {
+			if err := enterRunPhase(ctx, db, c, j, "feedback", ""); err != nil {
+				done <- result{err: err}
+				return
+			}
+			out, e := provider.feedback(ctx, input)
+			done <- result{out, e}
 			return
 		}
 		publish := streamProgress(ctx, c.events, j)
@@ -278,12 +297,12 @@ loop:
 				}
 			} else if native && input.Agent == "jd" && !extracting && input.Request.Mode != "followup" {
 				out = r.out
-				if err := startJDExtraction(ctx, db, c, j, out.Text); err != nil {
+				if err := enterRunPhase(ctx, db, c, j, "structured", out.Text); err != nil {
 					if ctx.Err() != nil {
 						code = "run_timeout"
 						break loop
 					}
-					if errors.Is(err, errJDStopped) {
+					if errors.Is(err, errPhaseStopped) {
 						break loop
 					}
 					return err
@@ -306,7 +325,9 @@ loop:
 	}
 	cancel()
 	if code != "" {
-		if extracting {
+		if evaluating {
+			code = "feedback_failed"
+		} else if extracting {
 			code = "structured_failed"
 		}
 		out.Text = snapshot()
@@ -390,11 +411,10 @@ func canExecuteFiles(input string) bool {
 	return e == nil || valid(e.Model, e.Endpoint, e.Input, e.Output)
 }
 
-var errJDStopped = errors.New("JD extraction stopped")
+var errPhaseStopped = errors.New("run phase stopped")
 
-// Persist analysis before submitting the second model call. Cancellation and
-// lease loss must prevent starting an extraction for a superseded attempt.
-func startJDExtraction(ctx context.Context, db *sql.DB, c runConfig, j claimedRun, text string) error {
+// Check cancellation and lease ownership before starting a non-streaming call.
+func enterRunPhase(ctx context.Context, db *sql.DB, c runConfig, j claimedRun, phase, text string) error {
 	save, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
 	cancelled, err := checkpoint(save, db, j, c.lease, text)
@@ -402,9 +422,9 @@ func startJDExtraction(ctx context.Context, db *sql.DB, c runConfig, j claimedRu
 		return err
 	}
 	if cancelled {
-		return errJDStopped
+		return errPhaseStopped
 	}
-	res, err := db.ExecContext(save, "UPDATE chat_runs SET phase='structured'"+ownsRun+" AND cancel_requested=0", j.id, j.worker, j.attempt)
+	res, err := db.ExecContext(save, "UPDATE chat_runs SET phase=?"+ownsRun+" AND cancel_requested=0", phase, j.id, j.worker, j.attempt)
 	if err != nil {
 		return err
 	}
@@ -413,10 +433,10 @@ func startJDExtraction(ctx context.Context, db *sql.DB, c runConfig, j claimedRu
 		return err
 	}
 	if n != 1 {
-		return errJDStopped
+		return errPhaseStopped
 	}
 	if c.events != nil {
-		v := runView{ID: j.id, Session: j.sid, Assistant: j.reply, Status: "running", Phase: "structured", Result: text, Attempt: j.attempt}
+		v := runView{ID: j.id, Session: j.sid, Assistant: j.reply, Status: "running", Phase: phase, Result: text, Attempt: j.attempt}
 		_ = c.events.publish(ctx, v, "status", map[string]string{"phase": v.Phase})
 	}
 	return nil
