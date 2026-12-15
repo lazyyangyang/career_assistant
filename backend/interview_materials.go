@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -72,7 +73,14 @@ func (a authAPI) registerProjectReads(mux *http.ServeMux, files *attachments) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"enabled": enabled, "formats": formats, "parse_modes": modes, "context_modes": []string{}, "limits": publicFileLimits(limits)})
 	})
-	get("materials", a.projectMaterials)
+	indexes := newIndexAPI(a.db, project)
+	get("materials", indexes.projectMaterials)
+	get("materials/{attachment}/index", indexes.handle)
+	mux.Handle("POST /api/interviews/materials/{attachment}/index/retry", authHandler(func(w http.ResponseWriter, r *http.Request) {
+		if u, ok := a.currentUser(w, r); ok {
+			indexes.handle(w, r, u.ID)
+		}
+	}, false))
 }
 
 func (v fileInfo) projectEligible() bool {
@@ -81,7 +89,7 @@ func (v fileInfo) projectEligible() bool {
 	return v.Upload == "uploaded" && v.previewable() && name != ext && slices.Contains(projectFormats, strings.ToLower(strings.TrimPrefix(ext, ".")))
 }
 
-func (a authAPI) projectMaterials(w http.ResponseWriter, r *http.Request, uid string) {
+func (api indexAPI) projectMaterials(w http.ResponseWriter, r *http.Request, uid string) {
 	var offset int64
 	if q := r.URL.Query(); q.Has("offset") {
 		n, err := strconv.ParseInt(q.Get("offset"), 10, 64)
@@ -91,8 +99,20 @@ func (a authAPI) projectMaterials(w http.ResponseWriter, r *http.Request, uid st
 		}
 		offset = n
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,filename,result_version,upload_status,parse_status,warnings,coverage
- FROM attachments WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at DESC,id LIMIT 51 OFFSET ?`, uid, offset)
+	ctx := r.Context()
+	tx, err := api.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		projectError(w, indexUnavailable)
+		return
+	}
+	defer tx.Rollback()
+	installed, err := indexTables(ctx, tx)
+	if err != nil {
+		projectError(w, indexUnavailable)
+		return
+	}
+	q, args := api.materialQuery(installed, uid)
+	rows, err := tx.QueryContext(ctx, q+" ORDER BY a.created_at DESC,a.id LIMIT 51 OFFSET ?", append(args, offset)...)
 	if err != nil {
 		failure(w, 503, "资料列表暂不可用")
 		return
@@ -106,15 +126,19 @@ func (a authAPI) projectMaterials(w http.ResponseWriter, r *http.Request, uid st
 			next = &n
 			break
 		}
-		var v fileInfo
-		var warnings, coverage json.RawMessage
-		if err := rows.Scan(&v.ID, &v.Name, &v.Version, &v.Upload, &v.Parse, &warnings, &coverage); err != nil {
+		var v materialRow
+		if err := v.scan(rows); err != nil {
 			failure(w, 503, "资料列表暂不可用")
 			return
 		}
-		items = append(items, map[string]any{"id": v.ID, "filename": v.Name, "result_version": v.Version, "parse_status": v.Parse, "warnings": warnings, "coverage": coverage, "can_prepare": v.projectEligible(), "index_status": "not_built", "index_error": nil, "can_build_index": false, "can_start": false})
+		eligible := v.projectEligible()
+		items = append(items, map[string]any{
+			"id": v.ID, "filename": v.Name, "result_version": v.Version, "parse_status": v.Parse,
+			"warnings": v.warnings, "coverage": v.coverage, "can_prepare": eligible,
+			"index_status": v.state, "index_error": v.code, "can_build_index": installed && api.enabled && eligible, "can_start": false,
+		})
 	}
-	if rows.Err() != nil {
+	if rows.Err() != nil || rows.Close() != nil || tx.Commit() != nil {
 		failure(w, 503, "资料列表暂不可用")
 		return
 	}

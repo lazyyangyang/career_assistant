@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3d，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3e，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -444,7 +444,7 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 
 - `/api/interviews/capabilities` 返回 interview-v1。`INTERVIEW_PROJECT_ENABLED` 默认关闭。开启且 007 表和快照配置就绪后返回 `preparation_enabled=true`。执行开关 `enabled` 仍为 false。
 - `/api/interviews/upload-capabilities` 在项目开关开启且已启用 M06 附件服务（`CHAT_ATTACHMENTS_ENABLED=true`）时提供 TXT、MD、PDF、DOCX 的上传限制。复用附件上传接口和解析 Worker，无需聊天模型容量配置。修改开关后重启 API。
-- `/api/interviews/materials?offset=0` 在关闭开关时仍允许查询本人未删除的资料。每页最多 50 条，使用返回的 `next_offset` 继续，null 表示结束。`can_prepare` 仅表示文件格式、上传和解析状态符合要求，partial 仍需按版本确认。尚未接入索引，`index_status` 为 not_built。
+- `/api/interviews/materials?offset=0` 在关闭开关时仍允许查询本人未删除的资料。每页最多 50 条，使用返回的 `next_offset` 继续，null 表示结束。`can_prepare` 仅表示文件格式、上传和解析状态符合要求，partial 仍需按版本确认。索引状态见 M08-3e。
 
 
 
@@ -455,7 +455,7 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `POST /api/interviews/preparations` 需要登录，JSON 上限 1 MiB。传入 `client_request_id`、`resume_id`、`resume_version`、可选的 `jd_context` 对象及 1 至 5 项不重复的 `materials`。每项提供 `attachment_id` 和 `result_version`。部分解析还需明确提交同版本的 `accepted_partial_version`。
 - 同一用户以同一请求 ID 和相同清单重试会返回原快照，清单变化返回 409。会话、快照和资料引用在一个事务内保存。快照保存确认时的简历正文、岗位信息、资料元数据、端点和检索配置，不保存模型密钥或附件全文。
 - `GET /api/interviews/preparations/by-request/{request_id}` 未找到时返回 null。`GET /api/interviews/{session_id}/snapshot` 仅返回本人快照。关闭项目开关后仍可查询和删除历史。资料版本过期时返回 invalidated 和失效列表。
-- `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。准备页尚未接入索引任务、检索与执行，普通面试入口不能继续项目会话。
+- `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。项目面试尚未接入检索与执行，普通面试入口不能继续项目会话。
 
 附件关联会话查询包含项目引用。引用期间禁止删除或过期清理原件。删除会话会级联删除快照与引用，最后一条聊天或面试引用解除后重新计算保留期。
 
@@ -497,7 +497,19 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `INTERVIEW_RETRIEVAL` 中的 `index_timeout_seconds` 默认 600 秒，`max_attempts` 默认 3 次，包含首次领取和故障接管。临时故障及构建超时在预算内重新排队，来源或向量校验失败直接终止。只保存允许的错误码。
 - Ctrl+C 停机或进程中断后，未发布数据不可用于检索。租约过期后其他实例可以清除暂存批次并从头重建。已完成的上游调用可能重复计费。
 
-M08-3b 的完整临时库测试会编译并启动独立 Worker，通过本地 HTTP 替身模拟中断与接管。当前仅处理已有任务，面向准备页的索引受理、状态查询和显式重试接口待 M08-3e 接入。
+M08-3b 的完整临时库测试会编译并启动独立 Worker，通过本地 HTTP 替身模拟中断与接管。索引受理和显式重试接口见 M08-3e。
+
+
+## M08-3e 项目资料索引查询与重试
+
+沿用 MySQL 迁移 001 至 008。API 与独立 Worker 使用相同的库、向量服务和索引配置。两端都需开启 `INTERVIEW_PROJECT_ENABLED` 和 `INTERVIEW_INDEX_ENABLED` 并在配置变更后重启。仅在允许发送资料的环境中开启。受理请求只写入 MySQL，批量模型调用由 Worker 执行。
+
+- `GET /api/interviews/materials/{attachment_id}/index` 查询本人未删除资料的索引。状态包括 not_built、queued、building、ready、failed、stale。解析版本或向量配置变化后旧索引显示为 stale。只有 ready 返回实际分块数。
+- `POST /api/interviews/materials/{attachment_id}/index/retry` 用于首次构建和显式重试。请求体示例为 `{"result_version":3}`。partial 资料须预览后明确提交同版本的 `accepted_partial_version`。版本变化、未就绪或未确认 partial 返回 409。关闭开关、向量配置不完整或缺少 008 时拒绝排队。
+- 同一账号、附件、解析版本和索引配置下，重复提交复用 queued、building 或 ready 任务。失败或失效的匹配任务清除暂存分块、重置尝试次数并重新排队。不同账号或已删除资料返回 404。
+- `GET /api/interviews/materials` 分页返回 `index_status`、`index_error`、`can_build_index`。开关关闭后仍可查询历史状态。可构建只表示配置、表和资料满足条件，不探测 Worker 在线状态。索引完成后 `can_start` 仍为 false，面试检索和执行尚未接入。
+
+M08-3b 的临时库测试覆盖认证、并发受理、Worker 构建失败、显式重试与发布回读。向量服务使用本地 HTTP 替身。
 
 
 ## 分阶段迁移

@@ -63,6 +63,9 @@ func checkProjectMaterials(t *testing.T, db *sql.DB, c authConfig, files *attach
 			t.Fatal(err)
 		}
 	}
+	if v := get("materials/"+fmt.Sprintf("%032x", 2)+"/index", token, 200); v["status"] != "not_built" || v["reason"] == nil {
+		t.Fatal(v)
+	}
 	first := get("materials", token, 200)
 	items := first["items"].([]any)
 	if len(items) != 50 || first["next_offset"] != float64(50) {
