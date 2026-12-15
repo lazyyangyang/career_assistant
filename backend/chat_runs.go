@@ -147,6 +147,10 @@ func (a authAPI) runRoutes(m *http.ServeMux, c runConfig) {
 				return
 			}
 		}
+		if errors.Is(err, projectModeConflict) {
+			projectError(w, err)
+			return
+		}
 		var fileErr uploadProblem
 		var problem runError
 		switch {

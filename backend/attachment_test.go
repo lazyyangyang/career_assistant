@@ -313,4 +313,8 @@ func TestAttachmentMySQL(t *testing.T) {
 		uid, tok := account("materials")
 		checkProjectMaterials(t, db, cfg, service, uid, tok, a)
 	})
+	t.Run("snapshots", func(t *testing.T) {
+		uid, tok := account("project")
+		checkSnapshots(t, db, cfg, service, uid, tok, token)
+	})
 }

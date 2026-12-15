@@ -75,6 +75,22 @@ func beginChatTurn(ctx context.Context, tx *sql.Tx, uid string, in chatInput) (c
 		if err != nil {
 			return turn, err
 		}
+		if s.agent == "interview" {
+			installed, e := snapshotsInstalled(ctx, tx)
+			if e != nil {
+				return turn, e
+			}
+			if installed {
+				var id string
+				e = tx.QueryRowContext(ctx, "SELECT id FROM interview_snapshots WHERE session_id=? FOR SHARE", sid).Scan(&id)
+				if e == nil {
+					return turn, projectModeConflict
+				}
+				if !errors.Is(e, sql.ErrNoRows) {
+					return turn, e
+				}
+			}
+		}
 		if s.pending.Valid {
 			return turn, errChatBusy
 		}

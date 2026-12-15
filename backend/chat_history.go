@@ -168,8 +168,20 @@ func hasFileLinks(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return installed, err
 }
 
+func sessionFileLinks(ctx context.Context, tx *sql.Tx) (string, error) {
+	installed, err := snapshotsInstalled(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	q := "SELECT m.session_id,c.attachment_id FROM chat_message_attachments c JOIN chat_messages m ON m.id=c.message_id"
+	if installed {
+		q += " UNION ALL SELECT s.session_id,i.attachment_id FROM interview_materials i JOIN interview_snapshots s ON s.id=i.snapshot_id"
+	}
+	return q, nil
+}
+
 func deleteChat(ctx context.Context, db *sql.DB, uid, sid string) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -186,8 +198,13 @@ func deleteChat(ctx context.Context, db *sql.DB, uid, sid string) error {
 		return err
 	}
 	var linked []string
+	var links string
 	if installed {
-		rows, e := tx.QueryContext(ctx, `SELECT a.id FROM attachments a JOIN chat_message_attachments c ON c.attachment_id=a.id JOIN chat_messages m ON m.id=c.message_id WHERE m.session_id=? AND a.user_id=? ORDER BY a.id FOR UPDATE`, sid, uid)
+		links, err = sessionFileLinks(ctx, tx)
+		if err != nil {
+			return err
+		}
+		rows, e := tx.QueryContext(ctx, "SELECT a.id FROM attachments a JOIN ("+links+") l ON l.attachment_id=a.id WHERE l.session_id=? AND a.user_id=? ORDER BY a.id FOR UPDATE", sid, uid)
 		if e != nil {
 			return e
 		}
@@ -211,7 +228,7 @@ func deleteChat(ctx context.Context, db *sql.DB, uid, sid string) error {
 	// The cascade removed only this session's links. Start retention on last release.
 	for _, id := range linked {
 		_, err = tx.ExecContext(ctx, `UPDATE attachments SET updated_at=CURRENT_TIMESTAMP(6)
- WHERE id=? AND user_id=? AND NOT EXISTS(SELECT 1 FROM chat_message_attachments WHERE attachment_id=?)`, id, uid, id)
+ WHERE id=? AND user_id=? AND NOT EXISTS(SELECT 1 FROM (`+links+`) l WHERE attachment_id=?)`, id, uid, id)
 		if err != nil {
 			return err
 		}

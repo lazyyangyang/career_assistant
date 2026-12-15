@@ -183,7 +183,7 @@ func (c *cleanupReport) cleanOne(parent context.Context, db *sql.DB, root *os.Ro
 			}
 		}
 		var protected bool
-		if err = tx.QueryRowContext(ctx, "SELECT "+fileProtected+" FROM attachments a WHERE a.id=?", id).Scan(&protected); err != nil {
+		if protected, err = fileProtection(ctx, tx, id); err != nil {
 			return err
 		}
 		if protected {

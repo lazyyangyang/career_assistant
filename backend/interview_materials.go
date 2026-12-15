@@ -21,12 +21,37 @@ func (a authAPI) registerProjectReads(mux *http.ServeMux, files *attachments) {
 			}
 		}, false))
 	}
-	get("capabilities", func(w http.ResponseWriter, _ *http.Request, _ string) {
+	get("preparations/by-request/{request}", a.projectSnapshot)
+	get("{sid}/snapshot", a.projectSnapshot)
+	mux.Handle("POST /api/interviews/preparations", authHandler(func(w http.ResponseWriter, r *http.Request) {
+		u, ok := a.currentUser(w, r)
+		if !ok {
+			return
+		}
+		if !project {
+			projectError(w, uploadProblem{503, "INTERVIEW_PROJECT_DISABLED", "项目资料面试尚未启用"})
+			return
+		}
+		a.projectSnapshot(w, r, u.ID)
+	}, false))
+	get("capabilities", func(w http.ResponseWriter, r *http.Request, _ string) {
+		ready := false
 		code, reason := "INTERVIEW_PROJECT_DISABLED", "项目资料面试尚未启用"
 		if project {
-			code, reason = "INTERVIEW_DEPENDENCY_UNAVAILABLE", "面试快照功能尚未接入"
+			code, reason = "INTERVIEW_DEPENDENCY_UNAVAILABLE", "面试快照数据库尚未准备"
+			ready, _ = snapshotsInstalled(r.Context(), a.db)
+			if ready {
+				_, _, endpointErr := projectEndpoints()
+				_, cfgErr := retrievalProfile()
+				ready = endpointErr == nil && cfgErr == nil
+				if ready {
+					reason = "可确认资料快照，资料面试任务尚未开放"
+				} else {
+					reason = "请检查资料面试端点与检索配置"
+				}
+			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": "interview-v1", "enabled": false, "preparation_enabled": false, "formats": projectFormats, "code": code, "reason": reason})
+		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": "interview-v1", "enabled": false, "preparation_enabled": ready, "formats": projectFormats, "code": code, "reason": reason})
 	})
 	get("upload-capabilities", func(w http.ResponseWriter, _ *http.Request, _ string) {
 		limits, err := fileLimits()

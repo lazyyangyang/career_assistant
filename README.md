@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-5、M08-1，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-2，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -127,7 +127,7 @@ SOURCE migrations/004_chat_history.sql
 - beginChatTurn 在调用方事务中创建会话或锁定本人已有会话，校验简历和业务类型，按顺序写入用户消息、助手占位消息，并记录 pending_message_id。首条消息的前 40 个字符作为标题。
 - finishChatTurn 仅接受匹配当前占位消息的回复并清除待处理标记。两个函数都由调用方决定提交或回滚。M05-2 已将任务受理、结束和失败状态与对应写入放在同一事务中。
 - 本阶段没有单独创建会话或写入消息的公共接口。任务和 Worker 见 M05-2。没有导入旧历史时，新库的会话列表为空。
-- M06-5 已接入附件历史回读和引用释放。面试快照清理待 M08 接入。
+- M06-5 已接入附件历史回读和引用释放。M08-2 同时保护面试快照引用。
 
 设置 M051_EMPTY_TEST_DSN，指向单独的空库并带 parseTime=true。在 backend 运行 go test -count=1 -v ./...，测试会创建 001 至 004 的表及合成账号。不要与其他模块的测试库共用。
 
@@ -442,11 +442,22 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 
 三个 GET 接口都需要登录，响应禁止缓存。沿用 MySQL 迁移 001 至 006，无新增表。
 
-- `/api/interviews/capabilities` 返回 interview-v1。`INTERVIEW_PROJECT_ENABLED` 默认关闭。开启后仍返回 `preparation_enabled=false` 和 `enabled=false`，本阶段尚不能创建快照或启动项目面试。
+- `/api/interviews/capabilities` 返回 interview-v1。`INTERVIEW_PROJECT_ENABLED` 默认关闭。开启且 007 表和快照配置就绪后返回 `preparation_enabled=true`。执行开关 `enabled` 仍为 false。
 - `/api/interviews/upload-capabilities` 在项目开关开启且已启用 M06 附件服务（`CHAT_ATTACHMENTS_ENABLED=true`）时提供 TXT、MD、PDF、DOCX 的上传限制。复用附件上传接口和解析 Worker，无需聊天模型容量配置。修改开关后重启 API。
 - `/api/interviews/materials?offset=0` 在关闭开关时仍允许查询本人未删除的资料。每页最多 50 条，使用返回的 `next_offset` 继续，null 表示结束。`can_prepare` 仅表示文件格式、上传和解析状态符合要求，partial 仍需按版本确认。尚未接入索引，`index_status` 为 not_built。
 
 
+
+## M08-2 项目面试准备快照
+
+在确认目标 MySQL 测试库已完成 001 至 006 后，从 backend 启动的 MySQL 客户端执行 `SOURCE migrations/007_interview_snapshots.sql`。部署时先更新 API 和附件维护程序，再开启 `INTERVIEW_PROJECT_ENABLED=true` 并重启 API。已有快照时保留两张表，勿回退至不识别快照引用的清理程序。
+
+- `POST /api/interviews/preparations` 需要登录，JSON 上限 1 MiB。传入 `client_request_id`、`resume_id`、`resume_version`、可选的 `jd_context` 对象及 1 至 5 项不重复的 `materials`。每项提供 `attachment_id` 和 `result_version`。部分解析还需明确提交同版本的 `accepted_partial_version`。
+- 同一用户以同一请求 ID 和相同清单重试会返回原快照，清单变化返回 409。会话、快照和资料引用在一个事务内保存。快照保存确认时的简历正文、岗位信息、资料元数据、端点和检索配置，不保存模型密钥或附件全文。
+- `GET /api/interviews/preparations/by-request/{request_id}` 未找到时返回 null。`GET /api/interviews/{session_id}/snapshot` 仅返回本人快照。关闭项目开关后仍可查询和删除历史。资料版本过期时返回 invalidated 和失效列表。
+- `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。尚未实现索引、检索与执行，普通面试入口不能继续项目会话。
+
+附件关联会话查询包含项目引用。引用期间禁止删除或过期清理原件。删除会话会级联删除快照与引用，最后一条聊天或面试引用解除后重新计算保留期。
 
 ## 分阶段迁移
 

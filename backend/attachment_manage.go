@@ -31,6 +31,20 @@ type fileInfo struct {
 const fileProtected = `EXISTS(SELECT 1 FROM chat_message_attachments m WHERE m.attachment_id=a.id)
  OR EXISTS(SELECT 1 FROM attachment_jobs j WHERE j.attachment_id=a.id AND j.status IN ('queued','running'))`
 
+func fileProtection(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	installed, err := snapshotsInstalled(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	q := "SELECT " + fileProtected
+	if installed {
+		q += " OR EXISTS(SELECT 1 FROM interview_materials i WHERE i.attachment_id=a.id)"
+	}
+	var protected bool
+	err = tx.QueryRowContext(ctx, q+" FROM attachments a WHERE a.id=?", id).Scan(&protected)
+	return protected, err
+}
+
 func ownedFile(ctx context.Context, tx *sql.Tx, id, uid string, write bool) (fileInfo, error) {
 	v := fileInfo{ID: id, Actions: []string{}}
 	missing := uploadProblem{404, "NOT_FOUND", "附件不存在"}
@@ -63,7 +77,7 @@ func ownedFile(ctx context.Context, tx *sql.Tx, id, uid string, write bool) (fil
 		v.Failure = &v.Warnings[0]
 	}
 	if v.Upload == "uploaded" {
-		if err = tx.QueryRowContext(ctx, "SELECT "+fileProtected+" FROM attachments a WHERE a.id=?", id).Scan(&v.protected); err != nil {
+		if v.protected, err = fileProtection(ctx, tx, id); err != nil {
 			return v, err
 		}
 		v.Actions = append(v.Actions, "download")
@@ -123,9 +137,11 @@ func (v fileInfo) preview(ctx context.Context, tx *sql.Tx, r *http.Request) (any
 }
 
 func (v fileInfo) sessions(ctx context.Context, tx *sql.Tx, uid string) (any, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.title,s.agent_type FROM chat_sessions s WHERE s.user_id=? AND EXISTS(
- SELECT 1 FROM chat_messages m JOIN chat_message_attachments c ON c.message_id=m.id
- WHERE m.session_id=s.id AND c.attachment_id=?) ORDER BY s.created_at DESC,s.id`, uid, v.ID)
+	links, err := sessionFileLinks(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT s.id,s.title,s.agent_type FROM chat_sessions s WHERE s.user_id=? AND s.id IN (SELECT session_id FROM ("+links+") links WHERE attachment_id=?) ORDER BY s.created_at DESC,s.id", uid, v.ID)
 	if err != nil {
 		return nil, err
 	}
