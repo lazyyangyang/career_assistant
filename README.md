@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-2，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3a，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -458,6 +458,13 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 - `INTERVIEW_RETRIEVAL` 使用 JSON 对象，例如 `{"model":"demo","embedding_model":"demo-embedding","embedding_dimensions":1024}`。公开端点来自 `OPENAI_BASE_URL` 和 `EMBEDDING_BASE_URL`，向量地址与密钥都未配置时沿用聊天地址。准备阶段不调用模型。尚未实现索引、检索与执行，普通面试入口不能继续项目会话。
 
 附件关联会话查询包含项目引用。引用期间禁止删除或过期清理原件。删除会话会级联删除快照与引用，最后一条聊天或面试引用解除后重新计算保留期。
+
+## M08-3a 项目资料分块
+
+`interview_chunks.go` 实现 `source-slices-v1`。输入为同一附件解析版本按序排列的片段、可选的解析字符总数和准备快照中的 config。每个片段单独切分，按 Unicode 码点记录从零开始、左闭右开的原文区间，保留页码、章节和片段 ID。仅跳过全空白块，保留其他块的原始空白并对 UTF-8 原文计算 SHA-256。
+
+默认每块 1200 个字符，单块最多 16000 字节，每份资料最多 512 块。超限、来源顺序或字符总数异常时整份失败。分块函数尚未接入索引 Worker，不写入向量或调用模型。可在 backend 运行 `go test -run 'TestInterviewSourceSlices|TestInterviewChunkFailures' .` 验证。
+
 
 ## 分阶段迁移
 
