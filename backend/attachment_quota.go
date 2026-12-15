@@ -15,11 +15,12 @@ import (
 )
 
 type attachmentLimits struct {
-	Document int64 `json:"document_bytes"`
-	User     int64 `json:"user_bytes"`
-	Active   int64 `json:"active_uploads_per_user"`
-	Chunk    int64 `json:"chunk_bytes"`
-	Lifetime int64 `json:"upload_ttl_seconds"`
+	Document  int64 `json:"document_bytes"`
+	User      int64 `json:"user_bytes"`
+	Active    int64 `json:"active_uploads_per_user"`
+	Chunk     int64 `json:"chunk_bytes"`
+	Retention int64 `json:"unlinked_ttl_seconds"`
+	Lifetime  int64 `json:"upload_ttl_seconds"`
 }
 type attachments struct {
 	store  *attachmentStore
@@ -38,13 +39,9 @@ func loadAttachments() (*attachments, error) {
 	if !on {
 		return nil, nil
 	}
-	limits := attachmentLimits{100 << 20, 1 << 30, 4, 4 << 20, 86400}
-	if raw := os.Getenv("ATTACHMENT_LIMITS"); raw != "" {
-		d := json.NewDecoder(strings.NewReader(raw))
-		d.DisallowUnknownFields()
-		if d.Decode(&limits) != nil || d.Decode(new(any)) != io.EOF || limits.Document <= 0 || limits.User <= 0 || limits.Active <= 0 || limits.Chunk <= 0 || limits.Lifetime <= 0 || limits.Lifetime > 31536000 || (limits.Document-1)/limits.Chunk >= 1<<32-1 {
-			return nil, errors.New("invalid ATTACHMENT_LIMITS")
-		}
+	limits, err := fileLimits()
+	if err != nil {
+		return nil, err
 	}
 	minFree := uint64(256 << 20)
 	if v, ok := os.LookupEnv("ATTACHMENT_MIN_FREE_BYTES"); ok {
@@ -244,4 +241,16 @@ func (s *attachments) reserve(ctx context.Context, db *sql.DB, uid string, in up
 		return uploadInfo{}, err
 	}
 	return v, tx.Commit()
+}
+
+func fileLimits() (attachmentLimits, error) {
+	limits := attachmentLimits{100 << 20, 1 << 30, 4, 4 << 20, 604800, 86400}
+	if raw := os.Getenv("ATTACHMENT_LIMITS"); raw != "" {
+		d := json.NewDecoder(strings.NewReader(raw))
+		d.DisallowUnknownFields()
+		if d.Decode(&limits) != nil || d.Decode(new(any)) != io.EOF || limits.Retention <= 0 || limits.Document <= 0 || limits.User <= 0 || limits.Active <= 0 || limits.Chunk <= 0 || limits.Lifetime <= 0 || limits.Lifetime > 31536000 || (limits.Document-1)/limits.Chunk >= 1<<32-1 {
+			return limits, errors.New("invalid ATTACHMENT_LIMITS")
+		}
+	}
+	return limits, nil
 }

@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-3，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4 和 M06-1 至 M06-4，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -232,6 +232,7 @@ SOURCE migrations/006_attachments.sql
 | active_uploads_per_user | 4 |
 | chunk_bytes | 4194304（4 MiB） |
 | upload_ttl_seconds | 86400（24 小时） |
+| unlinked_ttl_seconds | 604800（7 天） |
 
 POST /api/attachments/uploads 使用 M03 Bearer 认证。提交 client_upload_id、filename、size_bytes、sha256（64 位小写十六进制）和可选 declared_media_type。当前接受 TXT、MD、PDF、DOCX 的上传声明。声明校验不能证明实际文件类型。旧 DOC 尚未开放。
 
@@ -272,9 +273,34 @@ go run . --attachment-worker
 2. parse 再次验证原件，在独立子进程中提取文本。按版本保存片段、页码或章节、覆盖范围与警告。上传成功仍可能解析失败，需独立检查 parse_status。
 3. 租约 30 秒，每 10 秒续期。租约过期可接管，最多领取四次。文件无效直接失败，暂时性错误可重试。合并与解析分别使用 120 秒任务预算。Windows 解析子进程通过 Job Object 限制为 512 MiB 和单进程，Linux/macOS 使用 Go 软内存限制。
 
-支持 UTF-8 TXT/MD、PDF 和 DOCX 正文与表格。最多提取 500 万字符、4096 段，每段最多 16384 字符。PDF 最多检查 500 页，全为空白时标记 needs_ocr，不执行 OCR。DOCX 最多 10000 个条目、单项 100 MiB、展开共 200 MiB。达到截断条件或含未提取结构时可返回 partial。旧 DOC、附件预览接口和聊天引用尚未接入。
+支持 UTF-8 TXT/MD、PDF 和 DOCX 正文与表格。最多提取 500 万字符、4096 段，每段最多 16384 字符。PDF 最多检查 500 页，全为空白时标记 needs_ocr，不执行 OCR。DOCX 最多 10000 个条目、单项 100 MiB、展开共 200 MiB。达到截断条件或含未提取结构时可返回 partial。旧 DOC 和聊天引用写入尚未接入。
 
 使用 M061_EMPTY_TEST_DSN 独立空库运行 go test -count=1 -v ./...，TestAttachmentMySQL/leases 覆盖过期接管、取消、重试上限与版本写入。解析库与 Python 不同，复杂版面、字体和图片的提取结果可能不同。
+
+## M06-4 附件管理与过期清理
+
+沿用 006 表结构和 Bearer 认证。以下路径相对 /api/attachments/{id}，id 使用 attachment_id。非本人、已删除或不存在的附件返回 404。关闭上传开关后仍允许管理已有附件，解析重试返回 503。
+
+| 请求 | 行为 |
+| --- | --- |
+| GET 根路径 | 返回上传与解析状态、版本、覆盖范围、警告、失败原因和允许的操作 |
+| GET /preview?cursor=0 | 只读 ready 或 partial 的当前解析版本，每页最多十段。使用 next_cursor 继续，null 表示结束 |
+| GET /download | 下载本人已上传的原件，支持范围请求，禁止缓存和内容类型嗅探 |
+| GET /sessions | 返回本人关联聊天会话，按创建时间倒序去重 |
+| POST /retry | 未受引用保护的解析失败附件可重试，返回 202 和新 generation，由附件 Worker 处理 |
+| DELETE 根路径 | 正在处理或被引用时返回 409。成功返回 204，清除文本和原件，保留删除标记以便补清文件 |
+
+当前引用保护检查 chat_message_attachments。附件聊天写入与解除引用后的保留期刷新将在 M06-5 接入。面试快照和索引表尚未迁移，接入前需补齐引用保护。
+
+从 backend 使用与 API 一致的 MYSQL_DSN 和专用 ATTACHMENT_STORAGE_ROOT。先执行只读预览，核对数据库、目录、过期数、配额修复数、缺失原件和待删除文件数量。不同数据库不得共用附件根目录，旧的无记录目录可能被视为孤立文件。
+
+```powershell
+go run . --maintain-attachments
+```
+
+仅在确认目标和清理范围后才可追加 --execute --confirm-database "<预览中的 database>" --confirm-root "<预览中的 root>"。未设置定时任务。上传过期按 expires_at 判断，已上传或失败且未关联的附件按 updated_at 计算，默认保留七天。跳过有聊天引用、排队或运行中任务的附件。先提交删除标记，再清理对应文件。重复运行可补清中断后残留的原件。维护只识别服务端约定的文件名，跳过符号链接。
+
+设置 M061_EMPTY_TEST_DSN 指向独立空库后，go test -count=1 -v ./... 中的 TestAttachmentMySQL/management 验证账号隔离、原件下载、分页、引用保护和清理幂等。
 
 ## 分阶段迁移
 

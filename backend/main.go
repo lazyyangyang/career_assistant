@@ -67,6 +67,12 @@ func main() {
 	}
 	db := sql.OpenDB(connector)
 	defer db.Close()
+	if len(os.Args) >= 2 && os.Args[1] == "--maintain-attachments" {
+		if err := maintenanceCommand(db, cfg.Addr+"/"+cfg.DBName, os.Args[2:], os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxLifetime(3 * time.Minute)
