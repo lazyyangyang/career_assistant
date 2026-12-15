@@ -29,31 +29,38 @@ type speechConfig struct {
 }
 
 func loadSpeech() (speechConfig, bool) {
-	c := speechConfig{endpoint: strings.TrimSpace(os.Getenv("STT_TRANSCRIBE_URL")), model: strings.TrimSpace(os.Getenv("STT_MODEL")), key: strings.TrimSpace(os.Getenv("OPENAI_API_KEY")), ffmpeg: strings.Trim(strings.TrimSpace(os.Getenv("FFMPEG_BIN")), "'\""), timeout: 120 * time.Second}
+	c := speechConfig{model: strings.TrimSpace(os.Getenv("STT_MODEL")), key: strings.TrimSpace(os.Getenv("OPENAI_API_KEY")), ffmpeg: strings.Trim(strings.TrimSpace(os.Getenv("FFMPEG_BIN")), "'\"")}
 	if c.model == "" {
 		c.model = "whisper-1"
 	}
-	if c.endpoint == "" {
+	var ok bool
+	c.endpoint, c.timeout, ok = speechEndpoint("STT_TRANSCRIBE_URL", "STT_TRANSCRIBE_PATH", "audio/transcriptions", "STT_TIMEOUT_SECONDS")
+	return c, ok && c.key != ""
+}
+func speechEndpoint(urlName, pathName, defaultPath, timeoutName string) (string, time.Duration, bool) {
+	endpoint := strings.TrimSpace(os.Getenv(urlName))
+	timeout := 120 * time.Second
+	if endpoint == "" {
 		base := strings.TrimRight(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "/")
-		path := strings.TrimLeft(strings.TrimSpace(os.Getenv("STT_TRANSCRIBE_PATH")), "/")
+		path := strings.TrimLeft(strings.TrimSpace(os.Getenv(pathName)), "/")
 		if path == "" {
-			path = "audio/transcriptions"
+			path = defaultPath
 		}
-		c.endpoint = base + "/" + path
+		endpoint = base + "/" + path
 	}
-	if raw := os.Getenv("STT_TIMEOUT_SECONDS"); raw != "" {
+	if raw := os.Getenv(timeoutName); raw != "" {
 		n, err := strconv.ParseFloat(raw, 64)
 		if err != nil || !(n >= 0.001 && n <= 3600) {
-			return c, false
+			return "", 0, false
 		}
-		c.timeout = time.Duration(n * float64(time.Second))
+		timeout = time.Duration(n * float64(time.Second))
 	}
-	u, err := url.Parse(c.endpoint)
-	if err != nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" || c.key == "" {
-		return c, false
+	u, err := url.Parse(endpoint)
+	if err != nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" {
+		return "", 0, false
 	}
 	loop := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1" || u.Hostname() == "localhost"
-	return c, u.Scheme == "https" || u.Scheme == "http" && loop
+	return endpoint, timeout, u.Scheme == "https" || u.Scheme == "http" && loop
 }
 
 type speechError struct {

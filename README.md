@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-4，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-5，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -412,6 +412,31 @@ API 进程提供 POST /api/stt/transcribe，使用现有 Bearer 登录会话。�
 - 每个 API 进程最多同时处理四个请求。上传和转码结果各限制 25 MiB，上传至少 1024 字节，转码后的 WAV 至少 5000 字节。超限返回 413，并发繁忙返回 429。未配置返回 503，无法启动 FFmpeg 返回 500。
 - 兼容 text、transcript、transcription、transcript_text、result 字符串字段。上游错误或空结果返回 502，超时返回 504，不回传上游响应原文。
 - 在 backend 设置 STT_TEST_FFMPEG 为支持 libopus 的 FFmpeg 可执行文件路径，运行 go test -count=1 -v -run TestSpeech ./...。未设置时跳过实际转码测试。Windows 已用合成音频、真实 FFmpeg 和本机转写替身验证；未验收浏览器麦克风和真实服务商识别效果。
+
+## M07-5 语音合成 TTS
+
+在 API 进程配置语音服务并重启。POST /api/tts/synthesize 沿用 Bearer 登录会话，无需新表、聊天 Worker 或 FFmpeg。原前端仍连接 Python。
+
+```json
+{"text":"请介绍一个你参与的项目。"}
+```
+
+text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 voice 和 model 覆盖本次请求的默认值。API 使用 input 字段发送原文，向客户端返回音频二进制，供前端按 Blob 播放。API 不持久化文本和音频。启用前请确认允许向服务商发送待朗读内容。
+
+| API 环境变量 | 用途 |
+| --- | --- |
+| OPENAI_API_KEY | 与 STT 共用的服务商凭证，只通过环境配置注入 |
+| TTS_SPEECH_URL | 完整合成地址，优先于基地址与路径。远程使用 HTTPS，HTTP 仅限回环，不跟随重定向 |
+| OPENAI_BASE_URL | 未配置完整地址时必填，包含版本路径 |
+| TTS_SPEECH_PATH | 默认 /audio/speech |
+| TTS_MODEL | 默认 tts-1 |
+| TTS_VOICE | 默认 alloy |
+| TTS_RESPONSE_FORMAT | 默认 mp3，可配置 wav、opus、aac、flac、pcm、ogg、webm 或 m4a。需服务商支持，浏览器播放建议优先使用 MP3 |
+| TTS_TIMEOUT_SECONDS | 默认 120 秒，允许 0.001 至 3600 秒 |
+
+每个 API 进程最多四个并发合成请求。JSON 请求上限 64 KiB，音频上限 25 MiB。响应禁止缓存。上游未指明音频类型或只返回通用二进制类型时按配置补充。未配置返回 503，上游失败、空响应或非音频媒体类型返回 502，超时返回 504。错误响应不包含服务商返回的原文。
+
+进入 backend 运行 go test -count=1 -run TestSynthesis ./...。Windows 临时环境使用本机 HTTP 替身与 FFmpeg 测试音频验证二进制传输和解码。真实语音合成质量和浏览器播放尚未验收。
 
 ## 分阶段迁移
 
