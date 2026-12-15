@@ -177,6 +177,15 @@ func (v fileInfo) retry(ctx context.Context, tx *sql.Tx) (any, error) {
 }
 
 func retireFile(ctx context.Context, tx *sql.Tx, id string) error {
+	installed, err := indexTables(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if installed {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM interview_indexes WHERE attachment_id=?", id); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		"UPDATE attachment_uploads SET state=IF(state='canceled','canceled','expired'),reserved_bytes=0 WHERE attachment_id=?",
 		"UPDATE attachments SET upload_status=IF(upload_status='canceled','canceled','expired'),deleted_at=COALESCE(deleted_at,UNIX_TIMESTAMP()),storage_key=NULL WHERE id=?",
