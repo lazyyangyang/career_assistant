@@ -93,14 +93,18 @@ func (k indexKey) readReady(ctx context.Context, db *sql.DB) (string, []indexedC
 		return "", nil, err
 	}
 	defer tx.Rollback()
-	if _, err = k.checkFile(ctx, tx, false); err != nil {
+	return k.readReadyTx(ctx, tx)
+}
+
+func (k indexKey) readReadyTx(ctx context.Context, tx *sql.Tx) (string, []indexedChunk, error) {
+	if _, err := k.checkFile(ctx, tx, false); err != nil {
 		return "", nil, err
 	}
 	_, hash := k.config()
 	var id, manifest string
 	var raw []byte
 	var count int
-	err = tx.QueryRowContext(ctx, `SELECT id,config,chunk_count,manifest_hash FROM interview_indexes
+	err := tx.QueryRowContext(ctx, `SELECT id,config,chunk_count,manifest_hash FROM interview_indexes
  WHERE user_id=? AND attachment_id=? AND result_version=? AND config_hash=? AND status='ready'`,
 		k.Owner, k.Attachment, k.Version, hash).Scan(&id, &raw, &count, &manifest)
 	if errors.Is(err, sql.ErrNoRows) {

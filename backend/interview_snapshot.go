@@ -148,26 +148,12 @@ func readSnapshot(ctx context.Context, tx *sql.Tx, uid, request, sid string) (ma
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.filename,a.upload_status,a.parse_status,a.deleted_at IS NULL AND a.result_version=m.result_version
- FROM interview_materials m JOIN attachments a ON a.id=m.attachment_id AND a.user_id=? WHERE m.snapshot_id=?`, uid, id)
+	links, err := linkedMaterials(ctx, tx, uid, id)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	eligible := map[string]bool{}
-	for rows.Next() {
-		var f fileInfo
-		var current bool
-		if err = rows.Scan(&f.ID, &f.Name, &f.Upload, &f.Parse, &current); err != nil {
-			return nil, err
-		}
-		eligible[f.ID] = current && f.projectEligible()
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
 	var stored struct {
-		Materials []projectSelection `json:"materials"`
+		Materials []frozenMaterial `json:"materials"`
 	}
 	if err = json.Unmarshal(payload, &stored); err != nil {
 		return nil, err
@@ -175,7 +161,7 @@ func readSnapshot(ctx context.Context, tx *sql.Tx, uid, request, sid string) (ma
 	invalid := []string{}
 	state := "awaiting_index"
 	for _, m := range stored.Materials {
-		if !eligible[m.ID] {
+		if !m.matches(links[m.ID]) {
 			invalid = append(invalid, m.ID)
 			state = "invalidated"
 		}

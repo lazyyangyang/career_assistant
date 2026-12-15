@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-3e，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-4a，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -510,6 +510,18 @@ M08-3b 的完整临时库测试会编译并启动独立 Worker，通过本地 HT
 - `GET /api/interviews/materials` 分页返回 `index_status`、`index_error`、`can_build_index`。开关关闭后仍可查询历史状态。可构建只表示配置、表和资料满足条件，不探测 Worker 在线状态。索引完成后 `can_start` 仍为 false，面试检索和执行尚未接入。
 
 M08-3b 的临时库测试覆盖认证、并发受理、Worker 构建失败、显式重试与发布回读。向量服务使用本地 HTTP 替身。
+
+
+## M08-4a 检索范围与快照校验
+
+`interview_retrieval_scope.go` 为服务内部的读取入口，沿用 MySQL 迁移 001 至 008。`loadRetrievalScope` 在同一个可重复读事务中校验会话、快照和选中的已发布索引。返回前关闭事务。调用方应传入认证用户或已核验任务的用户 ID。后续在模型调用后保存证据前仍需重新校验。
+
+- 仅允许本人处于 active 状态的项目面试。使用确认时冻结的简历和 JD，修改当前简历不改变历史快照。
+- 核对项目及索引开关、向量服务配置、检索参数、聊天与向量端点。旧快照缺少端点时仍可回读历史，但不能用于新检索。
+- 先核对快照内所有资料的归属、引用、版本、文件 SHA-256、解析状态及 partial 确认版本。再按本轮指定的顺序读取最多五份不重复的资料。空列表不会扩大为全部资料。
+- 未加入本次面试的文件即使属于同一账号也不能读取。选中的任一索引未发布或清单校验失败时不返回部分结果。
+
+完整临时库测试见 `TestAttachmentMySQL/retrieval_scope`，随 M08-3b 的完整测试命令运行。当前未新增 HTTP 接口，尚未执行相似度排序、模型出题或证据保存。
 
 
 ## 分阶段迁移
