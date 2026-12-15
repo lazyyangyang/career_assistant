@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-5，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5 和 M07-1 至 M07-5、M08-1，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -437,6 +437,16 @@ text 必填，接受 1 至 4000 个 Unicode 字符，拒绝纯空白。可选 vo
 每个 API 进程最多四个并发合成请求。JSON 请求上限 64 KiB，音频上限 25 MiB。响应禁止缓存。上游未指明音频类型或只返回通用二进制类型时按配置补充。未配置返回 503，上游失败、空响应或非音频媒体类型返回 502，超时返回 504。错误响应不包含服务商返回的原文。
 
 进入 backend 运行 go test -count=1 -run TestSynthesis ./...。Windows 临时环境使用本机 HTTP 替身与 FFmpeg 测试音频验证二进制传输和解码。真实语音合成质量和浏览器播放尚未验收。
+
+## M08-1 项目面试准备页查询
+
+三个 GET 接口都需要登录，响应禁止缓存。沿用 MySQL 迁移 001 至 006，无新增表。
+
+- `/api/interviews/capabilities` 返回 interview-v1。`INTERVIEW_PROJECT_ENABLED` 默认关闭。开启后仍返回 `preparation_enabled=false` 和 `enabled=false`，本阶段尚不能创建快照或启动项目面试。
+- `/api/interviews/upload-capabilities` 在项目开关开启且已启用 M06 附件服务（`CHAT_ATTACHMENTS_ENABLED=true`）时提供 TXT、MD、PDF、DOCX 的上传限制。复用附件上传接口和解析 Worker，无需聊天模型容量配置。修改开关后重启 API。
+- `/api/interviews/materials?offset=0` 在关闭开关时仍允许查询本人未删除的资料。每页最多 50 条，使用返回的 `next_offset` 继续，null 表示结束。`can_prepare` 仅表示文件格式、上传和解析状态符合要求，partial 仍需按版本确认。尚未接入索引，`index_status` 为 not_built。
+
+
 
 ## 分阶段迁移
 

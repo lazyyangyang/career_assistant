@@ -309,4 +309,8 @@ func TestAttachmentMySQL(t *testing.T) {
 		checkFileManagement(t, db, service, h, uid, tok, token)
 	})
 	t.Run("chat", func(t *testing.T) { uid, _ := account("filechat"); checkAttachmentChat(t, db, service, uid, a) })
+	t.Run("project materials", func(t *testing.T) {
+		uid, tok := account("materials")
+		checkProjectMaterials(t, db, cfg, service, uid, tok, a)
+	})
 }

@@ -95,11 +95,7 @@ func (a authAPI) capabilities(s *attachments) http.Handler {
 		if enabled {
 			modes = append(modes, "full_text")
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"enabled": enabled, "formats": formats, "parse_modes": parse, "context_modes": modes, "limits": struct {
-			attachmentLimits
-			Tab      int `json:"files_per_tab"`
-			Parallel int `json:"chunks_per_file"`
-		}{limits, 2, 2}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"enabled": enabled, "formats": formats, "parse_modes": parse, "context_modes": modes, "limits": publicFileLimits(limits)})
 	}, false)
 }
 
@@ -270,4 +266,12 @@ func agentContext(agent string, resume, jd *string) []historyItem {
 		msgs = append(msgs, historyItem{"system", "补充上下文（用户此前保存的 JD 结构化结果）：\n" + *jd})
 	}
 	return msgs
+}
+
+func publicFileLimits(limits attachmentLimits) any {
+	return struct {
+		attachmentLimits
+		Tab      int `json:"files_per_tab"`
+		Parallel int `json:"chunks_per_file"`
+	}{limits, 2, 2}
 }
