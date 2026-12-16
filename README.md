@@ -1,6 +1,6 @@
 # Career Assistant
 
-以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-4a，原前端继续使用 Python。
+以 [Python 版本 4e0a710](https://github.com/lazyyangyang/ai_assistant/tree/4e0a7109d10ed9f5bb590910777e8cb6e3b6e4a4) 为接口基线，逐个模块迁移到 Go 和 MySQL。当前仓库已实现 M01 至 M04、M05-1 至 M05-4、M06-1 至 M06-5、M07-1 至 M07-5 和 M08-1 至 M08-4b，原前端继续使用 Python。
 
 ## M01 服务健康与 MySQL 连接
 
@@ -521,7 +521,18 @@ M08-3b 的临时库测试覆盖认证、并发受理、Worker 构建失败、显
 - 先核对快照内所有资料的归属、引用、版本、文件 SHA-256、解析状态及 partial 确认版本。再按本轮指定的顺序读取最多五份不重复的资料。空列表不会扩大为全部资料。
 - 未加入本次面试的文件即使属于同一账号也不能读取。选中的任一索引未发布或清单校验失败时不返回部分结果。
 
-完整临时库测试见 `TestAttachmentMySQL/retrieval_scope`，随 M08-3b 的完整测试命令运行。当前未新增 HTTP 接口，尚未执行相似度排序、模型出题或证据保存。
+完整临时库测试见 `TestAttachmentMySQL/retrieval_scope`，随 M08-3b 的完整测试命令运行。本阶段未新增 HTTP 接口，排序见 M08-4b。
+
+
+## M08-4b 向量检索与排序
+
+`retrieveInterviewBlocks` 接收服务端组装的完整查询字符串和本轮资料 ID。先校验会话和已发布索引，再在数据库事务外生成查询向量。查询超过 `embedding_input_bytes` 时拒绝调用，不截断正文。返回前重新校验快照，资料版本变化会使本轮结果失效。
+
+按余弦相似度降序排列，同分按附件 ID 和块序号升序。依次排除低于 `min_score` 的块、正文 SHA-256 与已选块相同的块、超出 `top_k` 的块。默认阈值 0，默认最多 5 块。候选记录保留分数与排除原因，选中块保留来源和索引标识，返回值不含向量。
+
+空选择跳过检索并进入澄清状态。实际检索后没有符合条件的资料时返回 `no_evidence`。模型调用失败单独返回错误。本阶段仅提供内部函数，尚未接入历史问答、上下文预算和面试任务。
+
+在 backend 运行 `go test -run 'TestRetrievalRanking|TestScaledCosine' .` 检查排序和数值边界。临时库联调沿用 M08-3b 的完整测试命令。
 
 
 ## 分阶段迁移

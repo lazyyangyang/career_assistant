@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -20,8 +21,15 @@ func checkRetrievalScope(t *testing.T, db *sql.DB, uid, other string) {
 	}
 	exec := func(q string, args ...any) { t.Helper(); _, err := db.Exec(q, args...); must(err) }
 	var calls atomic.Int32
+	var change atomic.Bool
+	var target string
 	client := testEmbeddingClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if change.Load() {
+			if _, e := db.Exec("UPDATE attachments SET result_version=2 WHERE id=?", target); e != nil {
+				t.Error(e)
+			}
+		}
 		w.Write([]byte(`{"data":[{"index":0,"embedding":[1,2,3]}]}`))
 	})
 	t.Setenv("INTERVIEW_PROJECT_ENABLED", "true")
@@ -107,6 +115,34 @@ func checkRetrievalScope(t *testing.T, db *sql.DB, uid, other string) {
 		t.Fatal("wrong source order")
 	}
 
+	skip, e := retrieveInterviewBlocks(ctx, db, uid, sid, nil, "")
+	must(e)
+	if skip.State != "retrieval_skipped_clarification" {
+		t.Fatal(skip.State)
+	}
+	for _, tc := range []struct{ id, query, code string }{
+		{outside, "query", "INTERVIEW_RESOURCE_UNAVAILABLE"},
+		{first, strings.Repeat("中", 5334), "INTERVIEW_QUERY_TOO_LARGE"},
+	} {
+		result, e := retrieveInterviewBlocks(ctx, db, uid, sid, []string{tc.id}, tc.query)
+		var problem uploadProblem
+		if result != nil || !errors.As(e, &problem) || problem.code != tc.code || calls.Load() != 2 {
+			t.Fatal(e)
+		}
+	}
+	ranked, e := retrieveInterviewBlocks(ctx, db, uid, sid, []string{second, first}, "项目职责")
+	must(e)
+	if len(ranked.Selected) != 2 || ranked.Selected[0].Attachment != min(first, second) || ranked.Selected[1].Score != 1 {
+		t.Fatal("unexpected ranking")
+	}
+	target = second
+	change.Store(true)
+	stale, e := retrieveInterviewBlocks(ctx, db, uid, sid, []string{first}, "项目职责")
+	change.Store(false)
+	if stale != nil || !errors.Is(e, retrievalVersionConflict) {
+		t.Fatal("stale retrieval", e)
+	}
+	exec("UPDATE attachments SET result_version=1 WHERE id=?", second)
 	check := func(code string) { t.Helper(); deny(uid, sid, []string{first}, 409, code) }
 	for name, value := range map[string]string{
 		"INTERVIEW_PROJECT_ENABLED": "false", "INTERVIEW_INDEX_ENABLED": "false",
@@ -147,7 +183,7 @@ func checkRetrievalScope(t *testing.T, db *sql.DB, uid, other string) {
 	defer history.Rollback()
 	view, e := readSnapshot(ctx, history, uid, "", sid)
 	must(e)
-	if view["id"] != snapshot || calls.Load() != 2 {
+	if view["id"] != snapshot || calls.Load() != 4 {
 		t.Fatal("history unavailable or unexpected provider request")
 	}
 }
