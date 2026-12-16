@@ -321,4 +321,5 @@ func TestAttachmentMySQL(t *testing.T) {
 	t.Run("index worker", func(t *testing.T) { uid, _ := account("indexworker"); checkIndexWorker(t, db, uid) })
 	t.Run("retrieval scope", func(t *testing.T) { uid, _ := account("scope"); checkRetrievalScope(t, db, uid, a) })
 	t.Run("index api", func(t *testing.T) { uid, tok := account("indexapi"); checkIndexAPI(t, db, cfg, uid, tok, token) })
+	t.Run("turn context", func(t *testing.T) { uid, _ := account("turncontext"); checkTurnContext(t, db, uid, a) })
 }
